@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/target/
+Cargo.lock.orig
+*.pdb
+
+# ローカルに置いたツールチェーン（プロジェクト外に置くのが原則）
+/.rustup/
+/.cargo/
+
+# Android / Gradle
+.gradle/
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.keystore
+keystore.properties
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
