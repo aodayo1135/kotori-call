@@ -1,0 +1,13 @@
+[package]
+name = "kotori-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kotori Call signaling protocol types (room join, SDP/ICE relay, peer state)"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
