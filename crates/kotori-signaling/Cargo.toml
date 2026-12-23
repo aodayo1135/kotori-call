@@ -1,0 +1,15 @@
+[package]
+name = "kotori-signaling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kotori Call tiny WebSocket signaling server (room join + SDP/ICE relay only)"
+
+[dependencies]
+kotori-protocol = { path = "../kotori-protocol" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+futures-util = "0.3"
+serde.workspace = true
+serde_json.workspace = true
