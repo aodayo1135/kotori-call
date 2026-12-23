@@ -1,0 +1,10 @@
+[package]
+name = "kotori-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kotori Call platform-independent core: adaptive screen-share profiles and media interfaces"
+
+[dependencies]
+serde.workspace = true
