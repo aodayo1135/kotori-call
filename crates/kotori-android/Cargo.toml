@@ -1,0 +1,16 @@
+[package]
+name = "kotori-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kotori Call Android native core (arm64-v8a, Android 9 / MediaPad M5)"
+
+[lib]
+name = "kotori_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kotori-protocol = { path = "../kotori-protocol" }
+kotori-core = { path = "../kotori-core" }
+jni = "0.21"
