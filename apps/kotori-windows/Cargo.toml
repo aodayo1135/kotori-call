@@ -1,0 +1,25 @@
+[package]
+name = "kotori-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kotori Call Windows 11 client (egui, lightweight, 60fps cap)"
+
+[[bin]]
+name = "kotori-call"
+path = "src/main.rs"
+
+[features]
+default = []
+# マイク/スピーカー入出力（cpal）。Windowsビルドでは有効化する。
+audio = ["dep:cpal"]
+# 画面キャプチャ（scrap）。Windowsビルドでは有効化する。
+screen = ["dep:scrap"]
+
+[dependencies]
+kotori-protocol = { path = "../../crates/kotori-protocol" }
+kotori-core = { path = "../../crates/kotori-core" }
+eframe = "0.29"
+cpal = { version = "0.15", optional = true }
+scrap = { version = "0.5", optional = true }
