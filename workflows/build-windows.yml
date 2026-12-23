@@ -1,0 +1,29 @@
+name: Build Windows (.exe)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Kotori Call (release, audio + screen)
+        run: cargo build --release -p kotori-windows --features audio,screen
+
+      - name: Upload .exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotori-call-windows-x64
+          path: target/release/kotori-call.exe
+          if-no-files-found: error
