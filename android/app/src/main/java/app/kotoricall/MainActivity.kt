@@ -6,7 +6,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -81,13 +83,29 @@ class MainActivity : Activity() {
             false
         }
 
+        // Kotori本体に寄せた配色: 生成りの背景、墨の文字、葉っぱの緑
+        val ink = Color.rgb(46, 42, 38)
+        val muted = Color.rgb(122, 114, 104)
+        val leaf = Color.rgb(95, 122, 94)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 48, 48, 48)
+            setBackgroundColor(Color.rgb(250, 246, 238))
         }
         root.addView(TextView(this).apply {
-            text = "Kotori Call"
-            textSize = 24f
+            text = "🐦 Kotori Call"
+            textSize = 26f
+            setTextColor(leaf)
+        })
+        root.addView(TextView(this).apply {
+            text = "軽くて、静かな、みんなの巣。Kotoriの通話用だよ"
+            textSize = 14f
+            setTextColor(muted)
+        })
+        root.addView(TextView(this).apply {
+            text = "ここは、あなたの巣。友達と軽く話そう"
+            textSize = 13f
+            setTextColor(Color.rgb(166, 124, 82))
         })
         serverInput = EditText(this).apply {
             hint = "サーバーURL（ws://host:8080/ws）"
@@ -109,11 +127,14 @@ class MainActivity : Activity() {
         createButton = Button(this).apply {
             text = "🐦 部屋を作る"
             textSize = 18f
+            backgroundTintList = ColorStateList.valueOf(leaf)
+            setTextColor(Color.WHITE)
             setOnClickListener { onCreateClicked() }
         }
         roomCodeLabel = TextView(this).apply {
             text = ""
             textSize = 32f
+            setTextColor(ink)
         }
         copyButton = Button(this).apply {
             text = "招待文をコピー"

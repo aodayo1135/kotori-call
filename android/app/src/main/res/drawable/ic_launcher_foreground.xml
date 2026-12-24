@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 小鳥と巣: Kotori本体のモチーフ。生成り背景に葉っぱ色の小鳥、茶色の巣 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- 巣 -->
+    <path android:fillColor="#A67C52"
+        android:pathData="M24,72 Q54,92 84,72 Q80,86 54,88 Q28,86 24,72 Z"/>
+    <path android:strokeColor="#8A6540" android:strokeWidth="2.5"
+        android:pathData="M30,74 Q54,86 78,74"/>
+    <!-- 小鳥の体と頭 -->
+    <path android:fillColor="#5F7A5E"
+        android:pathData="M54,30 m-13,0 a13,13 0 1,0 26,0 a13,13 0 1,0 -26,0"/>
+    <path android:fillColor="#5F7A5E"
+        android:pathData="M46,72 C32,66 30,48 42,40 C54,32 70,40 70,56 C70,68 58,76 46,72 Z"/>
+    <!-- お腹 -->
+    <path android:fillColor="#FAF6EE"
+        android:pathData="M52,72 C44,68 43,56 50,50 C58,44 67,50 66,60 C65,69 59,75 52,72 Z"/>
+    <!-- 翼 -->
+    <path android:fillColor="#4C664B"
+        android:pathData="M40,52 C48,48 56,52 54,60 C52,67 43,66 40,60 Z"/>
+    <!-- 目とくちばし -->
+    <path android:fillColor="#2E2A26"
+        android:pathData="M60,27 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0"/>
+    <path android:fillColor="#D9A441"
+        android:pathData="M66,30 L76,33 L66,37 Z"/>
+    <!-- 葉っぱ -->
+    <path android:fillColor="#7FA07A"
+        android:pathData="M30,34 C24,26 26,18 34,15 C36,23 35,31 30,34 Z"/>
+</vector>

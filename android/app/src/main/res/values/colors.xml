@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Kotori本体に寄せた配色: 生成り・墨・葉っぱ・巣 -->
+    <color name="ic_launcher_background">#FAF6EE</color>
+    <color name="kotori_bg">#FAF6EE</color>
+    <color name="kotori_card">#FFFDF8</color>
+    <color name="kotori_ink">#2E2A26</color>
+    <color name="kotori_muted">#7A7268</color>
+    <color name="kotori_leaf">#5F7A5E</color>
+    <color name="kotori_nest">#A67C52</color>
+</resources>

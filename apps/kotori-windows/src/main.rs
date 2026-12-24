@@ -18,17 +18,110 @@ use kotori_protocol::{PeerInfo, RoomCode};
 /// 内蔵シグナリングサーバーのポート（「部屋を作る」用）。
 const HOST_PORT: u16 = 8080;
 
+// Kotori 本体（軽くて、静かな、みんなの巣）に寄せた配色:
+// 温かい生成り色の背景、墨色の文字、葉っぱの緑のアクセント、巣の茶色。
+const BG: egui::Color32 = egui::Color32::from_rgb(250, 246, 238);
+const CARD: egui::Color32 = egui::Color32::from_rgb(255, 253, 248);
+const INK: egui::Color32 = egui::Color32::from_rgb(46, 42, 38);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(122, 114, 104);
+const LEAF: egui::Color32 = egui::Color32::from_rgb(95, 122, 94);
+const NEST: egui::Color32 = egui::Color32::from_rgb(166, 124, 82);
+
+fn apply_kotori_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::light();
+    visuals.panel_fill = BG;
+    visuals.window_fill = CARD;
+    visuals.extreme_bg_color = CARD;
+    visuals.faint_bg_color = egui::Color32::from_rgb(243, 236, 224);
+    visuals.override_text_color = Some(INK);
+    visuals.hyperlink_color = LEAF;
+    visuals.selection.bg_fill = egui::Color32::from_rgb(214, 226, 208);
+    visuals.selection.stroke.color = LEAF;
+    for w in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        w.rounding = egui::Rounding::same(10.0);
+        w.fg_stroke.color = INK;
+    }
+    visuals.widgets.inactive.bg_fill = CARD;
+    visuals.widgets.inactive.bg_stroke.color = egui::Color32::from_rgb(222, 212, 194);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(238, 243, 232);
+    visuals.widgets.hovered.bg_stroke.color = LEAF;
+    visuals.widgets.active.bg_fill = LEAF;
+    visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
+    ctx.set_visuals(visuals);
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 10.0);
+    style.spacing.button_padding = egui::vec2(14.0, 8.0);
+    ctx.set_style(style);
+}
+
+/// 小鳥と巣のアイコンをその場で描く（画像ファイル不要で軽く）。
+fn kotori_icon() -> egui::IconData {
+    let size = 64usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    let mut put = |x: i32, y: i32, c: (u8, u8, u8)| {
+        if x >= 0 && y >= 0 && (x as usize) < size && (y as usize) < size {
+            let i = (y as usize * size + x as usize) * 4;
+            rgba[i..i + 4].copy_from_slice(&[c.0, c.1, c.2, 255]);
+        }
+    };
+    for y in 0..size as i32 {
+        for x in 0..size as i32 {
+            let (dx, dy) = (x - 32, y - 32);
+            if dx * dx + dy * dy <= 30 * 30 {
+                put(x, y, (250, 246, 238)); // 生成りの丸背景
+            }
+            // 巣（下部の茶色い弧）
+            let nest = ((x - 32) as f32 / 20.0).powi(2) + ((y - 42) as f32 / 9.0).powi(2);
+            if nest <= 1.0 && y >= 40 {
+                put(x, y, (166, 124, 82));
+            }
+            // 小鳥の体（葉っぱ色の楕円）と頭
+            let body = ((x - 30) as f32 / 13.0).powi(2) + ((y - 34) as f32 / 11.0).powi(2);
+            let head = (x - 40).pow(2) + (y - 24).pow(2);
+            if body <= 1.0 || head <= 81 {
+                put(x, y, (95, 122, 94));
+            }
+            // お腹
+            let belly = ((x - 33) as f32 / 8.0).powi(2) + ((y - 38) as f32 / 7.0).powi(2);
+            if belly <= 1.0 {
+                put(x, y, (250, 246, 238));
+            }
+            if (x - 43).pow(2) + (y - 22).pow(2) <= 4 {
+                put(x, y, (46, 42, 38)); // 目
+            }
+            if (48..=53).contains(&x) && (y - 25).abs() <= 53 - x {
+                put(x, y, (217, 164, 65)); // くちばし
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size as u32,
+        height: size as u32,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([560.0, 640.0])
-            .with_title("Kotori Call"),
+            .with_title("Kotori Call — 軽くて、静かな、みんなの巣。")
+            .with_icon(kotori_icon()),
         ..Default::default()
     };
     eframe::run_native(
         "Kotori Call",
         options,
-        Box::new(|_cc| Ok(Box::new(KotoriApp::default()))),
+        Box::new(|cc| {
+            apply_kotori_theme(&cc.egui_ctx);
+            Ok(Box::new(KotoriApp::default()))
+        }),
     )
 }
 
@@ -386,8 +479,16 @@ impl eframe::App for KotoriApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Kotori Call");
-            ui.label("友達と軽く話すための、小さな通話アプリ");
+            ui.heading(egui::RichText::new("🐦 Kotori Call").color(LEAF));
+            ui.label(
+                egui::RichText::new("軽くて、静かな、みんなの巣。Kotoriの通話用だよ")
+                    .color(MUTED),
+            );
+            ui.label(
+                egui::RichText::new("ここは、あなたの巣。友達と軽く話そう")
+                    .color(NEST)
+                    .small(),
+            );
             ui.separator();
 
             ui.label("シグナリングサーバー");
