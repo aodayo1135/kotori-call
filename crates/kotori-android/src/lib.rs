@@ -23,7 +23,7 @@ use jni::JNIEnv;
 use kotori_client::media::H264Decoder;
 use kotori_client::{join_room, CallConfig, CallEvent, CallHandle, ShareProfile};
 use kotori_core::{AdaptiveController, DeviceTier};
-use kotori_protocol::{PeerId, PeerInfo};
+use kotori_protocol::{PeerId, PeerInfo, RoomCode};
 use tokio::runtime::Runtime;
 
 /// MediaPad M5 (Kirin 960) は Modest 扱い: 720p/60fps から開始し、苦しければ落とす。
@@ -262,6 +262,15 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_version(
     _this: JObject,
 ) -> jstring {
     java_string(&env, concat!("kotori-core ", env!("CARGO_PKG_VERSION")))
+}
+
+/// NativeBridge.generateRoomCode() に対応。「部屋を作る」用のランダムコード。
+#[no_mangle]
+pub extern "system" fn Java_app_kotoricall_NativeBridge_generateRoomCode(
+    env: JNIEnv,
+    _this: JObject,
+) -> jstring {
+    java_string(&env, RoomCode::generate().as_str())
 }
 
 /// NativeBridge.joinRoom(serverUrl, roomCode, displayName) に対応。

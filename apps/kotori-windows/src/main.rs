@@ -13,7 +13,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use eframe::egui;
 use kotori_client::{CallConfig, CallEvent};
 use kotori_core::{AdaptiveController, DeviceTier, ScreenShareProfile};
-use kotori_protocol::PeerInfo;
+use kotori_protocol::{PeerInfo, RoomCode};
+
+/// 内蔵シグナリングサーバーのポート（「部屋を作る」用）。
+const HOST_PORT: u16 = 8080;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -37,6 +40,11 @@ enum UiCommand {
         room_code: String,
         display_name: String,
     },
+    /// 部屋を作る: 内蔵サーバーを起動（済みなら再利用）して生成コードで入室。
+    CreateRoom {
+        room_code: String,
+        display_name: String,
+    },
     Leave,
     SetMuted(bool),
     SetSharing(bool, ScreenShareProfile),
@@ -52,6 +60,8 @@ enum UiEvent {
     PeerState(PeerInfo),
     RemoteVideo(u32, u32, Vec<u8>),
     Status(String),
+    /// 友達に伝える接続先（ws://<このPCのIP>:8080/ws）。
+    InviteUrl(String),
     Disconnected,
 }
 
@@ -60,6 +70,9 @@ struct KotoriApp {
     room_code: String,
     display_name: String,
     joined: bool,
+    /// 自分が部屋を作った（内蔵サーバーでホスト中）か。
+    hosting: bool,
+    invite_url: Option<String>,
     muted: bool,
     sharing: bool,
     fps_cap: u32,
@@ -88,6 +101,8 @@ impl Default for KotoriApp {
             room_code: String::new(),
             display_name: String::new(),
             joined: false,
+            hosting: false,
+            invite_url: None,
             muted: false,
             sharing: false,
             fps_cap: 60,
@@ -106,6 +121,15 @@ impl Default for KotoriApp {
     }
 }
 
+/// このPCのLAN内IPアドレス（友達に伝える接続先用）。
+/// UDPソケットを外部宛てに connect するだけでパケットは送らず、
+/// OSが選ぶ送信元アドレスを取り出す定番の方法。
+fn lan_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
+}
+
 /// 通話スレッド: tokio ランタイムで kotori-client を回す。
 fn spawn_call_thread(
     cmd_rx: Receiver<UiCommand>,
@@ -120,6 +144,8 @@ fn spawn_call_thread(
             .expect("tokio runtime");
         runtime.block_on(async move {
             let mut handle: Option<kotori_client::CallHandle> = None;
+            // 内蔵シグナリングサーバー（部屋を作った時に起動し、退出後も再利用する）
+            let mut embedded_server: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
             let mut decoder = kotori_client::media::H264Decoder::new().ok();
             // std mpsc を tokio 側で受けるための橋渡し
             let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -135,6 +161,41 @@ fn spawn_call_thread(
                     cmd = bridge_rx.recv() => {
                         match cmd {
                             Some(UiCommand::Join { server_url, room_code, display_name }) => {
+                                match kotori_client::join_room(
+                                    &server_url, &room_code, &display_name, CallConfig::default(),
+                                ).await {
+                                    Ok(h) => {
+                                        let _ = event_tx.send(UiEvent::Joined(h.peers.clone()));
+                                        handle = Some(h);
+                                    }
+                                    Err(e) => {
+                                        let _ = event_tx.send(UiEvent::Status(e));
+                                        let _ = event_tx.send(UiEvent::Disconnected);
+                                    }
+                                }
+                            }
+                            Some(UiCommand::CreateRoom { room_code, display_name }) => {
+                                if embedded_server.is_none() {
+                                    match kotori_signaling::start_embedded(HOST_PORT).await {
+                                        Ok(task) => embedded_server = Some(task),
+                                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                                            // 既に起動済み（前回の自分など）。そのまま再利用する
+                                        }
+                                        Err(e) => {
+                                            let _ = event_tx.send(UiEvent::Status(format!(
+                                                "内蔵サーバーを起動できませんでした: {e}"
+                                            )));
+                                            let _ = event_tx.send(UiEvent::Disconnected);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if let Some(ip) = lan_ip() {
+                                    let _ = event_tx.send(UiEvent::InviteUrl(format!(
+                                        "ws://{ip}:{HOST_PORT}/ws"
+                                    )));
+                                }
+                                let server_url = format!("ws://127.0.0.1:{HOST_PORT}/ws");
                                 match kotori_client::join_room(
                                     &server_url, &room_code, &display_name, CallConfig::default(),
                                 ).await {
@@ -241,8 +302,11 @@ impl KotoriApp {
                     self.remote_frame = Some((w, h, rgba));
                 }
                 UiEvent::Status(s) => self.status = s,
+                UiEvent::InviteUrl(url) => self.invite_url = Some(url),
                 UiEvent::Disconnected => {
                     self.joined = false;
+                    self.hosting = false;
+                    self.invite_url = None;
                     self.sharing = false;
                     self.screen_capture = None;
                     self.peers.clear();
@@ -335,6 +399,22 @@ impl eframe::App for KotoriApp {
 
             ui.horizontal(|ui| {
                 if ui
+                    .add_enabled(
+                        !self.joined,
+                        egui::Button::new(egui::RichText::new("🐦 部屋を作る").size(18.0)),
+                    )
+                    .clicked()
+                {
+                    // コードを自動生成して、内蔵サーバーでそのまま入室する
+                    self.room_code = RoomCode::generate().as_str().to_string();
+                    self.hosting = true;
+                    self.status = "部屋を作っています…".into();
+                    let _ = self.cmd_tx.send(UiCommand::CreateRoom {
+                        room_code: self.room_code.clone(),
+                        display_name: self.display_name.clone(),
+                    });
+                }
+                if ui
                     .add_enabled(!self.joined, egui::Button::new("部屋に入る"))
                     .clicked()
                 {
@@ -352,6 +432,33 @@ impl eframe::App for KotoriApp {
                     let _ = self.cmd_tx.send(UiCommand::Leave);
                 }
             });
+
+            if self.joined && !self.room_code.is_empty() {
+                ui.separator();
+                ui.label("ルームコード（友達に伝えてね）");
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&self.room_code).size(32.0).strong());
+                    if ui.button("コードをコピー").clicked() {
+                        ctx.copy_text(self.room_code.clone());
+                        self.status = "ルームコードをコピーしました".into();
+                    }
+                });
+                if self.hosting {
+                    if let Some(url) = &self.invite_url {
+                        ui.label(format!("友達の接続先サーバー: {url}"));
+                        if ui.button("招待文をコピー").clicked() {
+                            ctx.copy_text(format!(
+                                "Kotori Callで話そう🐦 サーバー: {url} ルームコード: {}",
+                                self.room_code
+                            ));
+                            self.status = "招待文をコピーしました".into();
+                        }
+                    }
+                    ui.small(
+                        "同じWi-Fi/LAN内の友達は上の接続先でそのまま入れます。                         インターネット越しの友達には、ルーターのポート開放（8080）と                         Windowsファイアウォールの許可が必要です。                         NATによっては音声がつながらない場合もあります（TURN未対応）。",
+                    );
+                }
+            }
 
             ui.separator();
             ui.horizontal(|ui| {

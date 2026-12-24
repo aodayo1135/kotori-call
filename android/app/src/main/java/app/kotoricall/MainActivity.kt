@@ -2,6 +2,8 @@ package app.kotoricall
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -38,6 +40,9 @@ class MainActivity : Activity() {
     private lateinit var serverInput: EditText
     private lateinit var roomInput: EditText
     private lateinit var nameInput: EditText
+    private lateinit var createButton: Button
+    private lateinit var roomCodeLabel: TextView
+    private lateinit var copyButton: Button
     private lateinit var joinButton: Button
     private lateinit var leaveButton: Button
     private lateinit var muteButton: Button
@@ -47,6 +52,8 @@ class MainActivity : Activity() {
     private var nativeOk = false
     @Volatile private var joined = false
     @Volatile private var joining = false
+    /** マイク権限待ちの「部屋を作る」か（許可後に生成コードで入室する）。 */
+    private var pendingCreate = false
     @Volatile private var muted = false
     @Volatile private var audioRunning = false
     private var micThread: Thread? = null
@@ -99,6 +106,19 @@ class MainActivity : Activity() {
         root.addView(roomInput)
         root.addView(nameInput)
 
+        createButton = Button(this).apply {
+            text = "🐦 部屋を作る"
+            textSize = 18f
+            setOnClickListener { onCreateClicked() }
+        }
+        roomCodeLabel = TextView(this).apply {
+            text = ""
+            textSize = 32f
+        }
+        copyButton = Button(this).apply {
+            text = "招待文をコピー"
+            setOnClickListener { onCopyClicked() }
+        }
         joinButton = Button(this).apply {
             text = "部屋に入る"
             setOnClickListener { onJoinClicked() }
@@ -115,6 +135,9 @@ class MainActivity : Activity() {
             text = "画面を共有"
             setOnClickListener { onShareClicked() }
         }
+        root.addView(createButton)
+        root.addView(roomCodeLabel)
+        root.addView(copyButton)
         root.addView(joinButton)
         root.addView(leaveButton)
         root.addView(muteButton)
@@ -190,6 +213,8 @@ class MainActivity : Activity() {
     }
 
     private fun updateButtons() {
+        createButton.isEnabled = nativeOk && !joined && !joining
+        copyButton.isEnabled = roomInput.text.toString().trim().isNotEmpty()
         joinButton.isEnabled = nativeOk && !joined && !joining
         leaveButton.isEnabled = nativeOk && joined
         muteButton.isEnabled = nativeOk && joined
@@ -202,6 +227,45 @@ class MainActivity : Activity() {
     }
 
     // ---- 入室 / 退出 ----
+
+    /** 部屋を作る: コードを自動生成して、設定済みサーバーへそのまま入室する。 */
+    private fun onCreateClicked() {
+        if (serverInput.text.toString().trim().isEmpty()) {
+            toast("先にサーバーURLを入力してください（友達のPCで部屋を作ってもらう手もあります）")
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingCreate = true
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO)
+            return
+        }
+        createRoom()
+    }
+
+    private fun createRoom() {
+        val code = NativeBridge.generateRoomCode()
+        roomInput.setText(code)
+        roomCodeLabel.text = code
+        copyInvite()
+        toast("部屋コード $code をコピーしました。友達に伝えてね")
+        joinRoom()
+    }
+
+    private fun onCopyClicked() {
+        copyInvite()
+        toast("招待文をコピーしました")
+    }
+
+    private fun copyInvite() {
+        val code = roomInput.text.toString().trim()
+        if (code.isEmpty()) return
+        val serverUrl = serverInput.text.toString().trim()
+        val invite = "Kotori Callで話そう🐦 サーバー: $serverUrl ルームコード: $code"
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard.setPrimaryClip(ClipData.newPlainText("Kotori Call 招待", invite))
+    }
 
     private fun onJoinClicked() {
         if (serverInput.text.toString().trim().isEmpty()) {
@@ -235,6 +299,7 @@ class MainActivity : Activity() {
                 joining = false
                 joined = ok
                 if (ok) {
+                    roomCodeLabel.text = roomCode
                     muted = false
                     NativeBridge.setMuted(false)
                     startAudioThreads()
@@ -253,6 +318,7 @@ class MainActivity : Activity() {
         if (CallService.isSharing) {
             CallService.stopShare(this)
         }
+        roomCodeLabel.text = ""
         remoteView.setImageBitmap(null)
         remoteBitmap = null
         updateButtons()
@@ -297,8 +363,14 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_AUDIO) {
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-                joinRoom()
+                if (pendingCreate) {
+                    pendingCreate = false
+                    createRoom()
+                } else {
+                    joinRoom()
+                }
             } else {
+                pendingCreate = false
                 toast("マイク権限が必要です")
             }
         }

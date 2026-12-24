@@ -24,4 +24,6 @@ eframe = "0.29"
 cpal = { version = "0.15", optional = true }
 scrap = { version = "0.5", optional = true }
 kotori-client = { path = "../../crates/kotori-client" }
+# 「部屋を作る」時の内蔵シグナリングサーバー用
+kotori-signaling = { path = "../../crates/kotori-signaling" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

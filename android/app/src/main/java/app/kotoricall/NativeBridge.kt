@@ -13,6 +13,9 @@ object NativeBridge {
     /** JNI疎通確認用。例: "kotori-core 0.1.0" */
     external fun version(): String
 
+    /** 「部屋を作る」用のランダムなルームコード（紛らわしい文字なし・6文字）。 */
+    external fun generateRoomCode(): String
+
     /**
      * 部屋へ入る。接続完了までブロックする（最大15秒）ので、
      * 必ずバックグラウンドスレッドから呼ぶこと。

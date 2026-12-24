@@ -45,6 +45,32 @@ impl RoomCode {
         Self(code)
     }
 
+    /// ランダムな6文字コードを生成する（「部屋を作る」用）。
+    /// 依存クレートを増やさないため、時刻・プロセスID・連番を
+    /// splitmix64 で混ぜてエントロピーにする。友達同士の部屋コード用途で、
+    /// 暗号学的な強さは狙っていない（コードを知る人だけが入れる前提）。
+    pub fn generate() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut state = nanos
+            ^ ((std::process::id() as u64) << 32)
+            ^ COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        let mut entropy = [0u8; 6];
+        for byte in &mut entropy {
+            // splitmix64
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            *byte = (z ^ (z >> 31)) as u8;
+        }
+        Self::from_entropy(entropy)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -194,6 +220,20 @@ mod tests {
         assert!(!code.as_str().contains(['0', 'O', '1', 'I']));
         // 生成したコードはそのまま parse できる
         assert_eq!(RoomCode::parse(code.as_str()).unwrap(), code);
+    }
+
+    #[test]
+    fn generated_room_codes_are_valid_and_varied() {
+        let codes: std::collections::HashSet<String> = (0..100)
+            .map(|_| RoomCode::generate().as_str().to_string())
+            .collect();
+        // 連番を混ぜているので連続生成でもほぼ全部違う
+        assert!(codes.len() > 90, "codes: {codes:?}");
+        for code in &codes {
+            assert_eq!(code.len(), 6);
+            assert!(!code.contains(['0', 'O', '1', 'I']));
+            assert_eq!(RoomCode::parse(code).unwrap().as_str(), code);
+        }
     }
 
     #[test]

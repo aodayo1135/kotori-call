@@ -121,6 +121,20 @@ pub fn router() -> axum::Router {
 
 type SharedRooms = std::sync::Arc<tokio::sync::Mutex<Rooms>>;
 
+/// アプリ内蔵ホスト用: `0.0.0.0:port` でシグナリングサーバーを起動する。
+/// Windows アプリの「部屋を作る」が使う。bind に成功したらサーバータスクを
+/// spawn して返す。既に誰か（自分の前回起動や別アプリ）が同じポートで
+/// 待ち受けている場合は `AddrInUse` エラーになるので、呼び出し側は
+/// その既存サーバーを再利用してよい。
+pub async fn start_embedded(
+    port: u16,
+) -> std::io::Result<tokio::task::JoinHandle<std::io::Result<()>>> {
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    Ok(tokio::spawn(async move {
+        axum::serve(listener, router()).await
+    }))
+}
+
 async fn ws_handler(
     ws: axum::extract::ws::WebSocketUpgrade,
     axum::extract::State(rooms): axum::extract::State<SharedRooms>,
@@ -270,6 +284,22 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         assert_eq!(rooms.room_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn embedded_server_second_start_is_addr_in_use() {
+        // 空きポートを1つ確保してから内蔵サーバーを2回起動する
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let first = start_embedded(port).await.unwrap();
+        let second = start_embedded(port).await;
+        assert_eq!(
+            second.unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse,
+            "2回目は再利用判定できるよう AddrInUse になること"
+        );
+        first.abort();
     }
 
     #[test]
