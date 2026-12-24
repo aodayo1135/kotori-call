@@ -176,16 +176,16 @@ class CallService : Service() {
                 buffer.get(out, 0, min(out.size, buffer.remaining()))
             } else if (plane.pixelStride == 4) {
                 // 行ストライドに詰め物がある場合は行ごとに詰め直す
-                for row in 0 until height) {
+                for (row in 0 until height) {
                     buffer.position(row * plane.rowStride)
                     buffer.get(out, row * rowBytes, rowBytes)
                 }
             } else {
                 // pixelStride が4でない珍しいケースは1ピクセルずつ詰め直す
                 var dst = 0
-                for row in 0 until height) {
+                for (row in 0 until height) {
                     var src = row * plane.rowStride
-                    for col in 0 until width) {
+                    for (col in 0 until width) {
                         buffer.position(src)
                         buffer.get(out, dst, 4)
                         src += plane.pixelStride
