@@ -115,6 +115,7 @@ async fn voice_and_screen_flow_between_peers() {
     let mut decoder = kotori_client::media::H264Decoder::new().unwrap();
     let mut got_audio = false;
     let mut got_video = false;
+    let mut seen: Vec<String> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline && !(got_audio && got_video) {
         match tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await {
@@ -128,9 +129,14 @@ async fn voice_and_screen_flow_between_peers() {
                     got_video = true;
                 }
             }
-            Ok(Some(other)) => eprintln!("event: {other:?}"),
+            Ok(Some(other)) => seen.push(format!("{other:?}")),
             _ => {}
         }
+    }
+    if !(got_audio && got_video) {
+        eprintln!(
+            "::error::media test got_audio={got_audio} got_video={got_video} events={seen:?}"
+        );
     }
     let b = sender.await.unwrap();
     assert!(got_audio, "相手の音声が届かなかった");

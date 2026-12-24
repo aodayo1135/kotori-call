@@ -159,6 +159,7 @@ struct PeerConn {
     video_track: Arc<TrackLocalStaticSample>,
     remote_set: bool,
     pending_ice: Vec<RTCIceCandidateInit>,
+    write_error_reported: bool,
 }
 
 type WsStream =
@@ -269,8 +270,15 @@ async fn run_actor(
                                 duration: Duration::from_millis(20),
                                 ..Default::default()
                             };
-                            for peer in peers.values() {
-                                let _ = peer.audio_track.write_sample(&sample).await;
+                            for peer in peers.values_mut() {
+                                if let Err(e) = peer.audio_track.write_sample(&sample).await {
+                                    if !peer.write_error_reported {
+                                        peer.write_error_reported = true;
+                                        let _ = events.send(CallEvent::Error(format!(
+                                            "音声送信エラー: {e}"
+                                        )));
+                                    }
+                                }
                             }
                         }
                     }
@@ -290,8 +298,15 @@ async fn run_actor(
                                     ),
                                     ..Default::default()
                                 };
-                                for peer in peers.values() {
-                                    let _ = peer.video_track.write_sample(&sample).await;
+                                for peer in peers.values_mut() {
+                                    if let Err(e) = peer.video_track.write_sample(&sample).await {
+                                        if !peer.write_error_reported {
+                                            peer.write_error_reported = true;
+                                            let _ = events.send(CallEvent::Error(format!(
+                                                "画面送信エラー: {e}"
+                                            )));
+                                        }
+                                    }
                                 }
                             }
                             Ok(_) => {}
@@ -468,6 +483,24 @@ async fn create_peer(
         })
     }));
 
+    let events_ice = events.clone();
+    let id_ice = peer_id.clone();
+    pc.on_ice_connection_state_change(Box::new(move |state| {
+        let events = events_ice.clone();
+        let id = id_ice.clone();
+        Box::pin(async move {
+            use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
+            if matches!(
+                state,
+                RTCIceConnectionState::Failed | RTCIceConnectionState::Disconnected
+            ) {
+                let _ = events.send(CallEvent::Error(format!(
+                    "ピア {id} とのICE接続が切れました ({state:?})"
+                )));
+            }
+        })
+    }));
+
     let events_track = events.clone();
     let from = peer_id.clone();
     pc.on_track(Box::new(move |track, _, _| {
@@ -514,6 +547,7 @@ async fn create_peer(
         video_track,
         remote_set: false,
         pending_ice: Vec::new(),
+        write_error_reported: false,
     })
 }
 
@@ -537,7 +571,7 @@ async fn start_offer(
         .create_offer(None)
         .await
         .map_err(|e| e.to_string())?;
-    let sdp = media::munge_sdp(&offer.sdp, config.tier.initial_profile());
+    let sdp = offer.sdp.clone();
     peer.pc
         .set_local_description(offer)
         .await
@@ -609,7 +643,9 @@ async fn deliver_signal(
                     username_fragment: None,
                 };
                 if peer.remote_set {
-                    let _ = peer.pc.add_ice_candidate(init).await;
+                    if let Err(e) = peer.pc.add_ice_candidate(init).await {
+                        let _ = events.send(CallEvent::Error(format!("ICE候補エラー: {e}")));
+                    }
                 } else {
                     peer.pending_ice.push(init);
                 }
