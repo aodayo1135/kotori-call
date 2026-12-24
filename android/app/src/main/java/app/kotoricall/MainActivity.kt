@@ -27,6 +27,8 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.nio.ByteBuffer
 import kotlin.math.max
 
@@ -50,6 +52,7 @@ class MainActivity : Activity() {
     private lateinit var muteButton: Button
     private lateinit var shareButton: Button
     private lateinit var remoteView: ImageView
+    private lateinit var tailscaleLabel: TextView
 
     private var nativeOk = false
     @Volatile private var joined = false
@@ -169,6 +172,14 @@ class MainActivity : Activity() {
         }
         root.addView(status)
 
+        // Tailscale案内（ポート開放なしでインターネット越しの友達とつながる方法）
+        tailscaleLabel = TextView(this).apply {
+            textSize = 13f
+            setTextColor(muted)
+        }
+        root.addView(tailscaleLabel)
+        refreshTailscaleLabel()
+
         remoteView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
@@ -186,6 +197,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (::tailscaleLabel.isInitialized) refreshTailscaleLabel()
         uiHandler.removeCallbacks(uiTick)
         uiHandler.post(uiTick)
     }
@@ -530,7 +542,45 @@ class MainActivity : Activity() {
         }
     }
 
+    /** TailscaleのIP（100.64.0.0/10）が付いていれば返す。無ければnull。 */
+    private fun tailscaleIp(): String? {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses) {
+                    if (addr is Inet4Address && isTailscaleIp(addr.address)) {
+                        return addr.hostAddress
+                    }
+                }
+            }
+            null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun refreshTailscaleLabel() {
+        val ip = tailscaleIp()
+        tailscaleLabel.text = if (ip != null) {
+            "Tailscale接続中: $ip（ポート開放不要）。" +
+                "部屋を作る友達の接続先（ws://100.x.x.x:8080/ws）とコードを入れて「部屋に入る」だけだよ"
+        } else {
+            "インターネット越しの友達とは、ポート開放なしのTailscaleがおすすめ。" +
+                "Playストアで入れて、友達と同じネットワーク（tailnet）に入ってね。" +
+                "MediaPad M5（Android 9）で動くかはストア表示で確認してね"
+        }
+    }
+
     companion object {
+        /** 100.64.0.0/10（Tailscaleのアドレス範囲）かどうか。 */
+        fun isTailscaleIp(bytes: ByteArray): Boolean {
+            if (bytes.size != 4) return false
+            val first = bytes[0].toInt() and 0xFF
+            val second = bytes[1].toInt() and 0xFF
+            return first == 100 && second in 64..127
+        }
+
         private const val REQ_AUDIO = 1
         private const val REQ_CAPTURE = 2
         private const val SAMPLE_RATE = 48_000

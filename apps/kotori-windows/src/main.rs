@@ -12,7 +12,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui;
 use kotori_client::{CallConfig, CallEvent};
-use kotori_core::{AdaptiveController, DeviceTier, ScreenShareProfile};
+use kotori_core::{
+    pick_invite_ipv4, AdaptiveController, DeviceTier, InviteKind, ScreenShareProfile,
+};
 use kotori_protocol::{PeerInfo, RoomCode};
 
 /// 内蔵シグナリングサーバーのポート（「部屋を作る」用）。
@@ -153,8 +155,8 @@ enum UiEvent {
     PeerState(PeerInfo),
     RemoteVideo(u32, u32, Vec<u8>),
     Status(String),
-    /// 友達に伝える接続先（ws://<このPCのIP>:8080/ws）。
-    InviteUrl(String),
+    /// 友達に伝える接続先（ws://<このPCのIP>:8080/ws）と、その種類。
+    InviteUrl(String, InviteKind),
     Disconnected,
 }
 
@@ -166,6 +168,7 @@ struct KotoriApp {
     /// 自分が部屋を作った（内蔵サーバーでホスト中）か。
     hosting: bool,
     invite_url: Option<String>,
+    invite_kind: Option<InviteKind>,
     muted: bool,
     sharing: bool,
     fps_cap: u32,
@@ -196,6 +199,7 @@ impl Default for KotoriApp {
             joined: false,
             hosting: false,
             invite_url: None,
+            invite_kind: None,
             muted: false,
             sharing: false,
             fps_cap: 60,
@@ -214,13 +218,28 @@ impl Default for KotoriApp {
     }
 }
 
-/// このPCのLAN内IPアドレス（友達に伝える接続先用）。
-/// UDPソケットを外部宛てに connect するだけでパケットは送らず、
-/// OSが選ぶ送信元アドレスを取り出す定番の方法。
-fn lan_ip() -> Option<std::net::IpAddr> {
+/// 友達に伝える接続先IPを選ぶ。Tailscale IP（100.64.0.0/10）があれば最優先
+/// （ポート開放なしでインターネット越しの友達とつながれる）、
+/// 無ければLAN IP。インターフェース列挙に失敗したらUDP connectの定番手口で補う。
+fn invite_ip() -> Option<(std::net::Ipv4Addr, InviteKind)> {
+    let mut candidates: Vec<std::net::Ipv4Addr> = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let std::net::IpAddr::V4(ip) = iface.ip() {
+                candidates.push(ip);
+            }
+        }
+    }
+    if let Some(picked) = pick_invite_ipv4(candidates) {
+        return Some(picked);
+    }
+    // フォールバック: パケットは送らず、OSが選ぶ送信元アドレスを取り出す
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
-    socket.local_addr().ok().map(|addr| addr.ip())
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) => pick_invite_ipv4([ip]),
+        std::net::IpAddr::V6(_) => None,
+    }
 }
 
 /// 通話スレッド: tokio ランタイムで kotori-client を回す。
@@ -283,10 +302,11 @@ fn spawn_call_thread(
                                         }
                                     }
                                 }
-                                if let Some(ip) = lan_ip() {
-                                    let _ = event_tx.send(UiEvent::InviteUrl(format!(
-                                        "ws://{ip}:{HOST_PORT}/ws"
-                                    )));
+                                if let Some((ip, kind)) = invite_ip() {
+                                    let _ = event_tx.send(UiEvent::InviteUrl(
+                                        format!("ws://{ip}:{HOST_PORT}/ws"),
+                                        kind,
+                                    ));
                                 }
                                 let server_url = format!("ws://127.0.0.1:{HOST_PORT}/ws");
                                 match kotori_client::join_room(
@@ -395,11 +415,15 @@ impl KotoriApp {
                     self.remote_frame = Some((w, h, rgba));
                 }
                 UiEvent::Status(s) => self.status = s,
-                UiEvent::InviteUrl(url) => self.invite_url = Some(url),
+                UiEvent::InviteUrl(url, kind) => {
+                    self.invite_url = Some(url);
+                    self.invite_kind = Some(kind);
+                }
                 UiEvent::Disconnected => {
                     self.joined = false;
                     self.hosting = false;
                     self.invite_url = None;
+                    self.invite_kind = None;
                     self.sharing = false;
                     self.screen_capture = None;
                     self.peers.clear();
@@ -546,7 +570,13 @@ impl eframe::App for KotoriApp {
                 });
                 if self.hosting {
                     if let Some(url) = &self.invite_url {
-                        ui.label(format!("友達の接続先サーバー: {url}"));
+                        let kind_label = match self.invite_kind {
+                            Some(InviteKind::Tailscale) => {
+                                "（Tailscale経由・ポート開放不要）"
+                            }
+                            _ => "（同じWi-Fi/LAN内向け）",
+                        };
+                        ui.label(format!("友達の接続先サーバー: {url} {kind_label}"));
                         if ui.button("招待文をコピー").clicked() {
                             ctx.copy_text(format!(
                                 "Kotori Callで話そう🐦 サーバー: {url} ルームコード: {}",
@@ -555,8 +585,24 @@ impl eframe::App for KotoriApp {
                             self.status = "招待文をコピーしました".into();
                         }
                     }
+                    match self.invite_kind {
+                        Some(InviteKind::Tailscale) => {
+                            ui.small(
+                                "Tailscale経由なのでポート開放は不要です。同じtailnetの友達は、招待文の接続先とコードでそのまま入れます。",
+                            );
+                        }
+                        _ => {
+                            ui.small(
+                                "同じWi-Fi/LAN内の友達は上の接続先でそのまま入れます。インターネット越しの友達とは、ポート開放なしでつながれるTailscaleがおすすめです（全員が入れて同じtailnetに入るだけ）。",
+                            );
+                            ui.hyperlink_to(
+                                "Tailscaleを入手（無料）",
+                                "https://tailscale.com/download",
+                            );
+                        }
+                    }
                     ui.small(
-                        "同じWi-Fi/LAN内の友達は上の接続先でそのまま入れます。                         インターネット越しの友達には、ルーターのポート開放（8080）と                         Windowsファイアウォールの許可が必要です。                         NATによっては音声がつながらない場合もあります（TURN未対応）。",
+                        "初回はWindowsファイアウォールでこのアプリの許可が必要です。NATによっては音声がつながらない場合もあります（TURN未対応）。",
                     );
                 }
             }

@@ -11,6 +11,42 @@ use serde::{Deserialize, Serialize};
 
 pub mod session;
 
+/// Tailscale のアドレス範囲（100.64.0.0/10）かどうか。
+/// この範囲のIPが付いていれば Tailscale 経由で友達とつながれる目印になる。
+pub fn is_tailscale_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+/// 招待文に載せる接続先の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InviteKind {
+    /// Tailscale経由（ポート開放不要、インターネット越しOK）
+    Tailscale,
+    /// 同じWi-Fi/LAN内向け
+    Lan,
+}
+
+/// 候補IPの中から招待用に一番よいものを選ぶ。
+/// Tailscale（100.64.0.0/10）を最優先し、無ければプライベートLAN IPを選ぶ。
+pub fn pick_invite_ipv4(
+    candidates: impl IntoIterator<Item = std::net::Ipv4Addr>,
+) -> Option<(std::net::Ipv4Addr, InviteKind)> {
+    let mut lan = None;
+    for ip in candidates {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+            continue;
+        }
+        if is_tailscale_ipv4(ip) {
+            return Some((ip, InviteKind::Tailscale));
+        }
+        if lan.is_none() && ip.is_private() {
+            lan = Some(ip);
+        }
+    }
+    lan.map(|ip| (ip, InviteKind::Lan))
+}
+
 /// 画面共有の絶対上限。60fpsしか出ないPCでも無理をしないための上限でもある。
 pub const MAX_SCREEN_FPS: u32 = 60;
 /// 音声は Opus 48kHz モノラル想定。会話用途なら 32kbps で十分軽い。
@@ -263,5 +299,41 @@ mod tests {
         assert_eq!(c.profile().max_fps, 60);
         c.set_user_fps_cap(30);
         assert_eq!(c.profile(), ScreenShareProfile::HD_30);
+    }
+
+    #[test]
+    fn tailscale_range_is_100_64_to_100_127() {
+        use std::net::Ipv4Addr;
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 100, 5, 9)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 63, 0, 1)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(10, 0, 0, 5)));
+    }
+
+    #[test]
+    fn invite_ip_prefers_tailscale_over_lan() {
+        use std::net::Ipv4Addr;
+        let picked = pick_invite_ipv4([
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(100, 101, 2, 3),
+        ]);
+        assert_eq!(
+            picked,
+            Some((Ipv4Addr::new(100, 101, 2, 3), InviteKind::Tailscale))
+        );
+    }
+
+    #[test]
+    fn invite_ip_falls_back_to_lan_and_skips_loopback() {
+        use std::net::Ipv4Addr;
+        assert_eq!(
+            pick_invite_ipv4([Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 168, 0, 20)]),
+            Some((Ipv4Addr::new(192, 168, 0, 20), InviteKind::Lan))
+        );
+        assert_eq!(pick_invite_ipv4([Ipv4Addr::LOCALHOST]), None);
+        assert_eq!(pick_invite_ipv4([]), None);
     }
 }

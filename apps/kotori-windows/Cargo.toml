@@ -27,6 +27,8 @@ kotori-client = { path = "../../crates/kotori-client" }
 # 「部屋を作る」時の内蔵シグナリングサーバー用
 kotori-signaling = { path = "../../crates/kotori-signaling" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# Tailscale IP（100.x）の自動検出用にネットワークインターフェースを列挙する
+if-addrs = "0.13"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
