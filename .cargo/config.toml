@@ -1,0 +1,5 @@
+# opus (audiopus_sys) の同梱 CMakeLists は古く、CMake 4 では
+# "Compatibility with CMake < 3.5 has been removed" で失敗する。
+# ポリシー下限を指定して全プラットフォーム（CI含む）で通す。
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
