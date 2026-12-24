@@ -19,7 +19,28 @@ export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}"
 export NDK_HOME="$ANDROID_NDK_HOME"
 
 cargo install cargo-ndk --locked
-cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p kotori-android
 
-gradle -p android assembleDebug --stacktrace
+# opus (audiopus_sys) は CMake でビルドされるため、Android ツールチェーンを明示する
+# （指定しないとホスト向けにビルドされて arm64 リンクで失敗する）。
+export CMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+export ANDROID_ABI="arm64-v8a"
+export ANDROID_PLATFORM="android-28"
+
+# 失敗時に原因が Actions の注釈で見えるよう、末尾を ::error:: で出す
+run_logged() {
+  local log
+  log="$(mktemp)"
+  if ! "$@" >"$log" 2>&1; then
+    tail -n 60 "$log"
+    while IFS= read -r line; do
+      echo "::error::$line"
+    done < <(tail -n 20 "$log")
+    return 1
+  fi
+  tail -n 20 "$log"
+}
+
+run_logged cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p kotori-android
+
+run_logged gradle -p android assembleDebug --stacktrace
 ls -lh android/app/build/outputs/apk/debug/app-debug.apk

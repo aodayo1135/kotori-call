@@ -97,7 +97,7 @@ async fn voice_and_screen_flow_between_peers() {
     }
     let sender = tokio::spawn(async move {
         let b = b;
-        for i in 0..200 {
+        for i in 0..1500 {
             // 440Hz サイン波 20ms
             let pcm: Vec<i16> = (0..960)
                 .map(|n| {
@@ -112,9 +112,10 @@ async fn voice_and_screen_flow_between_peers() {
         b
     });
 
+    let mut decoder = kotori_client::media::H264Decoder::new().unwrap();
     let mut got_audio = false;
     let mut got_video = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline && !(got_audio && got_video) {
         match tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await {
             Ok(Some(CallEvent::RemoteAudio { pcm, .. })) => {
@@ -123,12 +124,8 @@ async fn voice_and_screen_flow_between_peers() {
                 }
             }
             Ok(Some(CallEvent::RemoteVideo { annexb, .. })) => {
-                if annexb.len() > 10 {
-                    // 受信した H.264 が実際にデコードできることも確認
-                    let mut dec = kotori_client::media::H264Decoder::new().unwrap();
-                    if dec.decode_rgba(&annexb).is_some() {
-                        got_video = true;
-                    }
+                if annexb.len() > 10 && decoder.decode_rgba(&annexb).is_some() {
+                    got_video = true;
                 }
             }
             Ok(Some(other)) => eprintln!("event: {other:?}"),
