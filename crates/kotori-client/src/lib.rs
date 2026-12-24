@@ -454,8 +454,16 @@ async fn create_peer(
             if std::env::var("KOTORI_DEBUG").is_ok() {
                 eprintln!("[client] pc state {id}: {state:?}");
             }
-            if state == RTCPeerConnectionState::Connected {
-                let _ = events.send(CallEvent::PeerConnected(id));
+            match state {
+                RTCPeerConnectionState::Connected => {
+                    let _ = events.send(CallEvent::PeerConnected(id));
+                }
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Disconnected => {
+                    let _ = events.send(CallEvent::Error(format!(
+                        "ピア {id} との接続が切れました ({state:?})"
+                    )));
+                }
+                _ => {}
             }
         })
     }));
@@ -569,7 +577,7 @@ async fn deliver_signal(
                 .create_answer(None)
                 .await
                 .map_err(|e| e.to_string())?;
-            let sdp = media::munge_sdp(&answer.sdp, config.tier.initial_profile());
+            let sdp = answer.sdp.clone();
             peer.pc
                 .set_local_description(answer)
                 .await

@@ -35,7 +35,7 @@ run_logged() {
     tail -n 60 "$log"
     while IFS= read -r line; do
       echo "::error::$line"
-    done < <(tail -n 20 "$log")
+    done < <(grep -iE 'error|failed|undefined|not found|no such' "$log" | tail -n 30)
     return 1
   fi
   tail -n 20 "$log"
