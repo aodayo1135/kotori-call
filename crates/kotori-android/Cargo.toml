@@ -13,4 +13,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 kotori-protocol = { path = "../kotori-protocol" }
 kotori-core = { path = "../kotori-core" }
+kotori-client = { path = "../kotori-client" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 jni = "0.21"

@@ -1,8 +1,10 @@
 //! シグナリングサーバーの部屋管理ロジック。
 //! WebSocket の送受信（main.rs）と切り離してあり、単体テストできる。
 
+use futures_util::{SinkExt, StreamExt};
 use kotori_protocol::{
-    validate_display_name, PeerId, PeerInfo, RoomCode, ServerMessage, MAX_PEERS_PER_ROOM,
+    validate_display_name, ClientMessage, PeerId, PeerInfo, RoomCode, ServerMessage,
+    MAX_PEERS_PER_ROOM,
 };
 use std::collections::HashMap;
 use tokio::sync::mpsc;
@@ -105,6 +107,126 @@ impl Rooms {
     pub fn room_count(&self) -> usize {
         self.rooms.len()
     }
+}
+
+/// WebSocket ルーター。main と統合テストの両方から使う。
+pub fn router() -> axum::Router {
+    use axum::routing::get;
+    let rooms: SharedRooms = std::sync::Arc::new(tokio::sync::Mutex::new(Rooms::new()));
+    axum::Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/ws", get(ws_handler))
+        .with_state(rooms)
+}
+
+type SharedRooms = std::sync::Arc<tokio::sync::Mutex<Rooms>>;
+
+async fn ws_handler(
+    ws: axum::extract::ws::WebSocketUpgrade,
+    axum::extract::State(rooms): axum::extract::State<SharedRooms>,
+) -> impl axum::response::IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, rooms))
+}
+
+async fn handle_socket(socket: axum::extract::ws::WebSocket, rooms: SharedRooms) {
+    let (mut sender, mut receiver) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
+
+    // サーバー→クライアント送信タスク
+    let send_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            let Ok(text) = serde_json::to_string(&msg) else {
+                continue;
+            };
+            if sender
+                .send(axum::extract::ws::Message::Text(text.into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut joined: Option<(RoomCode, PeerId)> = None;
+    let mut muted = false;
+    let mut sharing = false;
+
+    while let Some(Ok(axum::extract::ws::Message::Text(text))) = receiver.next().await {
+        let Ok(msg) = serde_json::from_str::<ClientMessage>(&text) else {
+            let _ = tx.send(ServerMessage::Error {
+                code: "bad_message".into(),
+                message: "メッセージの形式が正しくありません".into(),
+            });
+            continue;
+        };
+        match msg {
+            ClientMessage::Join { room, display_name } => {
+                if joined.is_some() {
+                    continue;
+                }
+                let result = rooms
+                    .lock()
+                    .await
+                    .join(room.clone(), &display_name, tx.clone());
+                match result {
+                    Ok((peer_id, peers)) => {
+                        let _ = tx.send(ServerMessage::Joined {
+                            peer_id: peer_id.clone(),
+                            room: room.clone(),
+                            peers,
+                        });
+                        joined = Some((room, peer_id));
+                    }
+                    Err(JoinError::RoomFull) => {
+                        let _ = tx.send(ServerMessage::Error {
+                            code: "room_full".into(),
+                            message: "部屋が満員です（最大8人）".into(),
+                        });
+                    }
+                    Err(JoinError::InvalidName) => {
+                        let _ = tx.send(ServerMessage::Error {
+                            code: "invalid_name".into(),
+                            message: "表示名は1〜32文字で入力してください".into(),
+                        });
+                    }
+                }
+            }
+            ClientMessage::Signal { to, payload } => {
+                if let Some((room, peer_id)) = &joined {
+                    rooms.lock().await.relay(
+                        room,
+                        &to,
+                        ServerMessage::Signal {
+                            from: peer_id.clone(),
+                            payload,
+                        },
+                    );
+                }
+            }
+            ClientMessage::SetMute { muted: m } => {
+                muted = m;
+                if let Some((room, peer_id)) = &joined {
+                    rooms.lock().await.set_state(room, peer_id, muted, sharing);
+                }
+            }
+            ClientMessage::SetSharing { sharing: s } => {
+                sharing = s;
+                if let Some((room, peer_id)) = &joined {
+                    rooms.lock().await.set_state(room, peer_id, muted, sharing);
+                }
+            }
+            ClientMessage::Ping => {
+                let _ = tx.send(ServerMessage::Pong);
+            }
+            ClientMessage::Leave => break,
+        }
+    }
+
+    if let Some((room, peer_id)) = joined {
+        rooms.lock().await.leave(&room, &peer_id);
+    }
+    send_task.abort();
 }
 
 #[cfg(test)]

@@ -1,26 +1,220 @@
-//! マイク入力の境界（cpal）。feature `audio` 有効時のみコンパイルされる。
+//! マイク入力・スピーカー出力（cpal、feature `audio`）。
 //!
-//! TODO: 取得したPCMを Opus エンコードして WebRTC トラックへ流す。
-//! ここでは入力デバイスの列挙とレベル計測までの土台を用意する。
+//! 内部形式は 48kHz モノラル i16 に統一し、デバイス形式との変換はここで行う。
 
-use cpal::traits::{DeviceTrait, HostTrait};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
-pub fn default_input_device_name() -> Option<String> {
-    cpal::default_host()
-        .default_input_device()
-        .and_then(|d| d.name().ok())
+/// インターリーブされた多チャンネル PCM を 48kHz モノラルへ変換する。
+pub fn to_mono_48k(samples: &[f32], channels: usize, sample_rate: u32) -> Vec<i16> {
+    if channels == 0 || sample_rate == 0 || samples.is_empty() {
+        return Vec::new();
+    }
+    let frames = samples.len() / channels;
+    let mono: Vec<f32> = (0..frames)
+        .map(|f| {
+            samples[f * channels..(f + 1) * channels]
+                .iter()
+                .sum::<f32>()
+                / channels as f32
+        })
+        .collect();
+    resample(&mono, sample_rate, 48_000)
+        .into_iter()
+        .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+        .collect()
 }
 
-pub fn default_output_device_name() -> Option<String> {
-    cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.name().ok())
+/// 線形補間リサンプル（軽さ優先。会話音声には十分）。
+pub fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || from_rate == 0 || to_rate == 0 {
+        return Vec::new();
+    }
+    if from_rate == to_rate {
+        return samples.to_vec();
+    }
+    let out_len = samples.len() * to_rate as usize / from_rate as usize;
+    (0..out_len)
+        .map(|i| {
+            let pos = i as f64 * from_rate as f64 / to_rate as f64;
+            let idx = pos.floor() as usize;
+            let frac = (pos - idx as f64) as f32;
+            let a = samples[idx.min(samples.len() - 1)];
+            let b = samples[(idx + 1).min(samples.len() - 1)];
+            a + (b - a) * frac
+        })
+        .collect()
 }
 
-/// PCMサンプル列のピークレベル（0.0〜1.0）。マイクテスト表示用。
-pub fn peak_level(samples: &[i16]) -> f32 {
-    samples
-        .iter()
-        .map(|s| (*s as f32 / i16::MAX as f32).abs())
-        .fold(0.0f32, f32::max)
+/// 受信音声の再生バッファ（48kHz モノラル）。複数ピア分は加算ミックスする。
+pub type PlaybackBuffer = Arc<Mutex<VecDeque<i16>>>;
+
+pub fn new_playback_buffer() -> PlaybackBuffer {
+    Arc::new(Mutex::new(VecDeque::new()))
+}
+
+pub fn push_playback(buffer: &PlaybackBuffer, pcm: &[i16]) {
+    if let Ok(mut buf) = buffer.lock() {
+        // 溜まりすぎたら古い分を捨てて遅延を抑える（最大約0.5秒）
+        if buf.len() > 24_000 {
+            let excess = buf.len() - 24_000;
+            buf.drain(..excess);
+        }
+        for (i, sample) in pcm.iter().enumerate() {
+            if i < buf.len() {
+                buf[i] = buf[i].saturating_add(*sample);
+            } else {
+                buf.push_back(*sample);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+mod device {
+    use super::*;
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::sync::mpsc::Sender;
+
+    pub struct AudioIo {
+        _input: Option<cpal::Stream>,
+        _output: Option<cpal::Stream>,
+    }
+
+    /// マイク入力を開始し、48kHzモノラルPCMを `tx` へ流す。
+    /// スピーカー出力は `playback` バッファから再生する。
+    pub fn start(tx: Sender<Vec<i16>>, playback: PlaybackBuffer) -> Result<AudioIo, String> {
+        let host = cpal::default_host();
+        let input = start_input(&host, tx).ok();
+        let output = start_output(&host, playback).ok();
+        if input.is_none() && output.is_none() {
+            return Err("音声デバイスを開けませんでした".into());
+        }
+        Ok(AudioIo {
+            _input: input,
+            _output: output,
+        })
+    }
+
+    fn start_input(host: &cpal::Host, tx: Sender<Vec<i16>>) -> Result<cpal::Stream, String> {
+        let device = host
+            .default_input_device()
+            .ok_or("マイクが見つかりません")?;
+        let config = device.default_input_config().map_err(|e| e.to_string())?;
+        let channels = config.channels() as usize;
+        let rate = config.sample_rate().0;
+        let stream_config: cpal::StreamConfig = config.clone().into();
+        let err_fn = |e| eprintln!("マイク入力エラー: {e}");
+        let stream = match config.sample_format() {
+            cpal::SampleFormat::F32 => device.build_input_stream(
+                &stream_config,
+                move |data: &[f32], _| {
+                    let _ = tx.send(to_mono_48k(data, channels, rate));
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_input_stream(
+                &stream_config,
+                move |data: &[i16], _| {
+                    let f: Vec<f32> = data.iter().map(|s| *s as f32 / i16::MAX as f32).collect();
+                    let _ = tx.send(to_mono_48k(&f, channels, rate));
+                },
+                err_fn,
+                None,
+            ),
+            _ => return Err("未対応のマイク形式です".into()),
+        }
+        .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(stream)
+    }
+
+    fn start_output(host: &cpal::Host, playback: PlaybackBuffer) -> Result<cpal::Stream, String> {
+        let device = host
+            .default_output_device()
+            .ok_or("スピーカーが見つかりません")?;
+        let config = device.default_output_config().map_err(|e| e.to_string())?;
+        let channels = config.channels() as usize;
+        let rate = config.sample_rate().0;
+        let stream_config: cpal::StreamConfig = config.clone().into();
+        let err_fn = |e| eprintln!("スピーカー出力エラー: {e}");
+        let mut pos = 0.0f64;
+        let step = 48_000.0 / rate as f64;
+        let stream = match config.sample_format() {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [f32], _| {
+                    fill(data, channels, &playback, &mut pos, step, |s| {
+                        s as f32 / i16::MAX as f32
+                    });
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [i16], _| {
+                    fill(data, channels, &playback, &mut pos, step, |s| s);
+                },
+                err_fn,
+                None,
+            ),
+            _ => return Err("未対応のスピーカー形式です".into()),
+        }
+        .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(stream)
+    }
+
+    fn fill<T: Copy>(
+        data: &mut [T],
+        channels: usize,
+        playback: &PlaybackBuffer,
+        pos: &mut f64,
+        step: f64,
+        convert: impl Fn(i16) -> T,
+    ) {
+        let Ok(mut buf) = playback.lock() else { return };
+        for frame in data.chunks_mut(channels.max(1)) {
+            let idx = *pos as usize;
+            let sample = if idx < buf.len() { buf[idx] } else { 0 };
+            for out in frame.iter_mut() {
+                *out = convert(sample);
+            }
+            *pos += step;
+        }
+        let consumed = (*pos as usize).min(buf.len());
+        buf.drain(..consumed);
+        *pos -= consumed as f64;
+        if buf.is_empty() {
+            *pos = 0.0;
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+pub use device::{start, AudioIo};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stereo_44k_to_mono_48k() {
+        let stereo: Vec<f32> = (0..4410).flat_map(|_| [0.5, 0.5]).collect();
+        let mono = to_mono_48k(&stereo, 2, 44_100);
+        assert_eq!(mono.len(), 4800);
+        assert!(mono.iter().all(|s| (*s as i32 - 16_383).abs() < 10));
+    }
+
+    #[test]
+    fn playback_mixes_and_caps() {
+        let buf = new_playback_buffer();
+        push_playback(&buf, &[1000, 2000]);
+        push_playback(&buf, &[500]);
+        let locked = buf.lock().unwrap();
+        assert_eq!(locked[0], 1500);
+        assert_eq!(locked[1], 2000);
+    }
 }

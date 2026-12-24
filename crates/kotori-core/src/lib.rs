@@ -4,8 +4,8 @@
 //! - 画面共有の適応プロファイル（最大60fps、弱い端末では30fps/720pへ落とす）
 //! - 音声・画面キャプチャ・WebRTC セッションの trait（境界）定義
 //!
-//! 実際のマイク/スピーカー/画面取得は各プラットフォーム側クレートが実装する。
-//! WebRTC のメディア転送そのものは未実装（TODO: `media` モジュール参照）。
+//! 実際のマイク/スピーカー/画面取得は各プラットフォーム側が実装し、
+//! WebRTC のメディア転送は kotori-client クレートが担当する。
 
 use serde::{Deserialize, Serialize};
 
@@ -162,10 +162,8 @@ impl AdaptiveController {
 pub mod media {
     //! メディア入出力の境界（trait）。
     //!
-    //! TODO(未実装): WebRTC セッション本体。
-    //! 次のステップでは `webrtc` クレート等を使い、ここで定義した
-    //! キャプチャ結果を Opus / VP8-H264 トラックへ流し込む実装を追加する。
-    //! 現時点では音声・映像の転送は動作しない。シグナリングとUIの土台のみ。
+    //! メディア入出力の型定義。実際の転送は kotori-client が
+    //! Opus / H.264 トラックへ流し込む形で実装済み。
 
     /// 20ms分のモノラルPCM（48kHzなら960サンプル）。
     pub struct AudioFrame {
@@ -201,7 +199,7 @@ pub mod media {
         fn next_frame(&mut self) -> Option<VideoFrame>;
     }
 
-    /// 1ピアとの WebRTC 接続の境界。実装は今後の作業。
+    /// 1ピアとの WebRTC 接続の境界（実装は kotori-client）。
     pub trait PeerSession: Send {
         fn set_muted(&mut self, muted: bool);
         fn set_sharing(&mut self, sharing: bool);

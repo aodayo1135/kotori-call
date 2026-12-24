@@ -1,0 +1,23 @@
+[package]
+name = "kotori-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kotori Call client: signaling WebSocket + WebRTC P2P mesh (Opus audio, H.264 screen share capped at 60fps)"
+
+[dependencies]
+kotori-protocol = { path = "../kotori-protocol" }
+kotori-core = { path = "../kotori-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+serde_json.workspace = true
+webrtc = "0.13"
+opus = "0.3"
+openh264 = "0.6"
+bytes = "1"
+
+[dev-dependencies]
+kotori-signaling = { path = "../kotori-signaling" }
+axum = { version = "0.8", features = ["ws"] }

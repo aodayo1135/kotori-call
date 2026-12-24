@@ -4,28 +4,75 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.media.projection.MediaProjectionManager
-import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.nio.ByteBuffer
+import kotlin.math.max
 
 /**
  * 最小限のKotlinシェル。Composeは使わず素のViewで軽く保つ。
- * 役割は「権限リクエスト」「MediaProjection同意」「前面サービス開始」だけ。
- * 通話そのものは Rust コア (NativeBridge) が担当する予定（現状は未実装）。
+ * 役割は「権限リクエスト」「マイク/スピーカー」「MediaProjection同意」と
+ * 相手画面・ステータスの表示だけ。通話そのものは Rust コア (NativeBridge) が担当。
+ *
+ * Android 9 (API 28) で使えるAPIのみ使用（AudioRecord/AudioTrack の Builder は API 23+）。
  */
 class MainActivity : Activity() {
     private lateinit var status: TextView
+    private lateinit var serverInput: EditText
     private lateinit var roomInput: EditText
     private lateinit var nameInput: EditText
-    private var muted = false
+    private lateinit var joinButton: Button
+    private lateinit var leaveButton: Button
+    private lateinit var muteButton: Button
+    private lateinit var shareButton: Button
+    private lateinit var remoteView: ImageView
+
+    private var nativeOk = false
+    @Volatile private var joined = false
+    @Volatile private var joining = false
+    @Volatile private var muted = false
+    @Volatile private var audioRunning = false
+    private var micThread: Thread? = null
+    private var playbackThread: Thread? = null
+    private var remoteBitmap: Bitmap? = null
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    /** ステータスと相手画面を定期更新する（約20fps）。 */
+    private val uiTick = object : Runnable {
+        override fun run() {
+            refreshUi()
+            uiHandler.postDelayed(this, UI_TICK_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        nativeOk = try {
+            NativeBridge.version()
+            true
+        } catch (e: Throwable) {
+            // .so 未同梱など。ボタンは押せても接続できないことを正直に表示する
+            false
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -35,40 +82,136 @@ class MainActivity : Activity() {
             text = "Kotori Call"
             textSize = 24f
         })
-        roomInput = EditText(this).apply { hint = "ルームコード" }
-        nameInput = EditText(this).apply { hint = "表示名" }
+        serverInput = EditText(this).apply {
+            hint = "サーバーURL（ws://host:8080/ws）"
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+        }
+        roomInput = EditText(this).apply {
+            hint = "ルームコード"
+            setSingleLine(true)
+        }
+        nameInput = EditText(this).apply {
+            hint = "表示名"
+            setSingleLine(true)
+        }
+        root.addView(serverInput)
         root.addView(roomInput)
         root.addView(nameInput)
 
-        root.addView(Button(this).apply {
+        joinButton = Button(this).apply {
             text = "部屋に入る"
             setOnClickListener { onJoinClicked() }
-        })
-        root.addView(Button(this).apply {
-            text = "ミュート切替"
-            setOnClickListener {
-                muted = !muted
-                status.text = if (muted) "ミュート中" else "ミュート解除"
-                // TODO: Rustコアへミュート状態を伝える
-            }
-        })
-        root.addView(Button(this).apply {
+        }
+        leaveButton = Button(this).apply {
+            text = "退出"
+            setOnClickListener { onLeaveClicked() }
+        }
+        muteButton = Button(this).apply {
+            text = "ミュート"
+            setOnClickListener { onMuteClicked() }
+        }
+        shareButton = Button(this).apply {
             text = "画面を共有"
-            setOnClickListener { requestScreenCapture() }
-        })
+            setOnClickListener { onShareClicked() }
+        }
+        root.addView(joinButton)
+        root.addView(leaveButton)
+        root.addView(muteButton)
+        root.addView(shareButton)
 
         status = TextView(this).apply {
-            text = try {
-                "未接続 (${NativeBridge.version()})"
-            } catch (e: UnsatisfiedLinkError) {
-                "未接続 (ネイティブライブラリ未同梱)"
-            }
+            text = if (nativeOk) "未接続" else "未接続（ネイティブライブラリ未同梱）"
         }
         root.addView(status)
+
+        remoteView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+            contentDescription = "相手の画面"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        root.addView(remoteView)
         setContentView(root)
+        updateButtons()
     }
 
+    override fun onResume() {
+        super.onResume()
+        uiHandler.removeCallbacks(uiTick)
+        uiHandler.post(uiTick)
+    }
+
+    override fun onPause() {
+        uiHandler.removeCallbacks(uiTick)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacks(uiTick)
+        if (isFinishing) {
+            stopAudioThreads()
+            if (CallService.isSharing) {
+                CallService.stopShare(this)
+            }
+            if (nativeOk && joined) {
+                Thread { NativeBridge.leaveRoom() }.start()
+            }
+            joined = false
+        }
+        super.onDestroy()
+    }
+
+    // ---- UI更新 ----
+
+    private fun refreshUi() {
+        if (!nativeOk) return
+        status.text = NativeBridge.statusText()
+        // 共有状態はサービス側が正（システムUIから止められた場合に追従する）
+        shareButton.text = if (CallService.isSharing) "画面共有を止める" else "画面を共有"
+
+        val frame = NativeBridge.pollVideoFrame() ?: return
+        val width = NativeBridge.videoWidth()
+        val height = NativeBridge.videoHeight()
+        if (width <= 0 || height <= 0 || frame.size < width * height * 4) return
+        var bitmap = remoteBitmap
+        if (bitmap == null || bitmap.width != width || bitmap.height != height) {
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            remoteBitmap = bitmap
+            remoteView.setImageBitmap(bitmap)
+        }
+        // ARGB_8888 のメモリ配置は R,G,B,A なので RGBA をそのまま流し込める
+        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame))
+        remoteView.invalidate()
+    }
+
+    private fun updateButtons() {
+        joinButton.isEnabled = nativeOk && !joined && !joining
+        leaveButton.isEnabled = nativeOk && joined
+        muteButton.isEnabled = nativeOk && joined
+        muteButton.text = if (muted) "ミュート解除" else "ミュート"
+        shareButton.isEnabled = nativeOk && joined
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    // ---- 入室 / 退出 ----
+
     private fun onJoinClicked() {
+        if (serverInput.text.toString().trim().isEmpty()) {
+            toast("サーバーURLを入力してください")
+            return
+        }
+        if (roomInput.text.toString().trim().isEmpty()) {
+            toast("ルームコードを入力してください")
+            return
+        }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -79,23 +222,56 @@ class MainActivity : Activity() {
     }
 
     private fun joinRoom() {
-        val ok = try {
-            NativeBridge.joinRoom(
-                roomInput.text.toString(),
-                nameInput.text.toString()
-            )
-        } catch (e: UnsatisfiedLinkError) {
-            false
-        }
-        status.text = if (ok) {
-            "入室しました"
-        } else {
-            // 正直に伝える: シグナリング接続はまだ未実装
-            "まだ接続できません（通話機能は実装中です）"
-        }
+        if (!nativeOk || joined || joining) return
+        val serverUrl = serverInput.text.toString().trim()
+        val roomCode = roomInput.text.toString().trim()
+        val displayName = nameInput.text.toString().trim().ifEmpty { "ゲスト" }
+        joining = true
+        updateButtons()
+        // joinRoom は接続完了までブロックするので別スレッドで呼ぶ
+        Thread {
+            val ok = NativeBridge.joinRoom(serverUrl, roomCode, displayName)
+            runOnUiThread {
+                joining = false
+                joined = ok
+                if (ok) {
+                    muted = false
+                    NativeBridge.setMuted(false)
+                    startAudioThreads()
+                } else {
+                    toast("接続できませんでした")
+                }
+                updateButtons()
+            }
+        }.start()
     }
 
-    private fun requestScreenCapture() {
+    private fun onLeaveClicked() {
+        if (!joined) return
+        joined = false
+        stopAudioThreads()
+        if (CallService.isSharing) {
+            CallService.stopShare(this)
+        }
+        remoteView.setImageBitmap(null)
+        remoteBitmap = null
+        updateButtons()
+        Thread { NativeBridge.leaveRoom() }.start()
+    }
+
+    private fun onMuteClicked() {
+        muted = !muted
+        NativeBridge.setMuted(muted)
+        updateButtons()
+    }
+
+    // ---- 画面共有 ----
+
+    private fun onShareClicked() {
+        if (CallService.isSharing) {
+            CallService.stopShare(this)
+            return
+        }
         val manager = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
         startActivityForResult(manager.createScreenCaptureIntent(), REQ_CAPTURE)
@@ -104,18 +280,12 @@ class MainActivity : Activity() {
     @Deprecated("最小シェルのため旧APIを使用")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_CAPTURE && resultCode == RESULT_OK && data != null) {
-            // 同意が取れたら前面サービスを開始する。
-            // TODO: resultCode/data を CallService 経由で Rust コアへ渡し、
-            //       VirtualDisplay のフレーム取得を開始する。
-            val intent = Intent(this, CallService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
-            }
-            Toast.makeText(this, "画面共有の準備ができました（転送は実装中）", Toast.LENGTH_SHORT)
-                .show()
+        if (requestCode != REQ_CAPTURE) return
+        if (resultCode == RESULT_OK && data != null) {
+            // 同意結果は前面サービスへ渡し、サービス側で VirtualDisplay を作る
+            CallService.startShare(this, resultCode, data)
+        } else {
+            toast("画面共有が許可されませんでした")
         }
     }
 
@@ -125,15 +295,153 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_AUDIO &&
-            grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
-        ) {
-            joinRoom()
+        if (requestCode == REQ_AUDIO) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                joinRoom()
+            } else {
+                toast("マイク権限が必要です")
+            }
+        }
+    }
+
+    // ---- マイク / スピーカー ----
+
+    private fun startAudioThreads() {
+        stopAudioThreads()
+        val audioManager = getSystemService(AudioManager::class.java)
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        audioRunning = true
+        micThread = Thread({ micLoop() }, "kotori-mic").apply { start() }
+        playbackThread = Thread({ playbackLoop() }, "kotori-playback").apply { start() }
+    }
+
+    private fun stopAudioThreads() {
+        audioRunning = false
+        micThread = null
+        playbackThread = null
+        val audioManager = getSystemService(AudioManager::class.java)
+        if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+            audioManager.mode = AudioManager.MODE_NORMAL
+        }
+    }
+
+    /** マイク 48kHz モノラル PCM16 を 20ms 単位で Rust へ送る。 */
+    private fun micLoop() {
+        val minBuffer = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuffer <= 0) {
+            runOnUiThread { toast("マイクを初期化できません") }
+            return
+        }
+        val recorder = try {
+            AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(max(minBuffer, FRAME_SAMPLES * 2 * 4))
+                .build()
+        } catch (e: Exception) {
+            runOnUiThread { toast("マイクを初期化できません") }
+            return
+        }
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            runOnUiThread { toast("マイクを初期化できません（48kHz非対応の可能性）") }
+            return
+        }
+        try {
+            recorder.startRecording()
+            val buffer = ShortArray(FRAME_SAMPLES)
+            while (audioRunning) {
+                val read = recorder.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                if (read > 0 && !muted) {
+                    NativeBridge.sendAudioPcm(
+                        if (read == buffer.size) buffer else buffer.copyOf(read)
+                    )
+                } else if (read < 0) {
+                    break
+                }
+            }
+        } catch (e: Exception) {
+            // 退出時の停止などで起きうる。ステータス表示側で状態は分かる
+        } finally {
+            try {
+                recorder.stop()
+            } catch (e: Exception) {
+                // 既に止まっている場合
+            }
+            recorder.release()
+        }
+    }
+
+    /** Rust から再生用PCMを取り出して 48kHz モノラルで鳴らす。 */
+    private fun playbackLoop() {
+        val minBuffer = AudioTrack.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuffer <= 0) return
+        val track = try {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(max(minBuffer, FRAME_SAMPLES * 2 * 4))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        } catch (e: Exception) {
+            return
+        }
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            track.release()
+            return
+        }
+        try {
+            track.play()
+            while (audioRunning) {
+                val pcm = NativeBridge.pollAudioPcm()
+                if (pcm.isEmpty()) {
+                    Thread.sleep(10)
+                } else {
+                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                }
+            }
+        } catch (e: Exception) {
+            // 退出時の停止などで起きうる
+        } finally {
+            try {
+                track.stop()
+            } catch (e: Exception) {
+                // 既に止まっている場合
+            }
+            track.release()
         }
     }
 
     companion object {
         private const val REQ_AUDIO = 1
         private const val REQ_CAPTURE = 2
+        private const val SAMPLE_RATE = 48_000
+        private const val FRAME_SAMPLES = 960 // 20ms
+        private const val UI_TICK_MS = 50L
     }
 }

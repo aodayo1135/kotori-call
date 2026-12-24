@@ -1,0 +1,143 @@
+//! 実シグナリングサーバー + 実WebRTC で2クライアントの通話・画面共有を実証する。
+
+use std::time::Duration;
+
+use kotori_client::{join_room, CallConfig, CallEvent};
+use kotori_core::ScreenShareProfile;
+
+async fn start_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, kotori_signaling::router())
+            .await
+            .unwrap();
+    });
+    format!("ws://{addr}/ws")
+}
+
+fn local_config() -> CallConfig {
+    // ローカルテストでは STUN 不要（host candidate でつながる）
+    CallConfig {
+        ice_servers: vec![],
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_clients_join_and_relay_signaling() {
+    let url = start_server().await;
+    let mut a = join_room(&url, "KOTORI", "あお", local_config())
+        .await
+        .unwrap();
+    assert!(a.peers.is_empty());
+
+    let b = join_room(&url, "KOTORI", "友達", local_config())
+        .await
+        .unwrap();
+    assert_eq!(b.peers.len(), 1);
+    assert_eq!(b.peers[0].display_name, "あお");
+
+    // A 側に PeerJoined が届く
+    let mut saw_joined = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_joined {
+        if let Ok(Some(CallEvent::PeerJoined(peer))) =
+            tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await
+        {
+            assert_eq!(peer.display_name, "友達");
+            saw_joined = true;
+        }
+    }
+    assert!(saw_joined, "PeerJoined が届かなかった");
+
+    // ミュート状態が相手へ伝わる
+    b.set_muted(true);
+    let mut saw_state = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_state {
+        if let Ok(Some(CallEvent::PeerState(peer))) =
+            tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await
+        {
+            assert!(peer.muted);
+            saw_state = true;
+        }
+    }
+    assert!(saw_state, "PeerState が届かなかった");
+
+    b.leave();
+    a.leave();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_and_screen_flow_between_peers() {
+    // WebRTC は UDP が必須。UDP 送信が禁止されたサンドボックスでは
+    // 実証できないため明示的にスキップする（GitHub Actions では実行される）。
+    let udp_ok = std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|s| s.send_to(b"ping", "127.0.0.1:9"))
+        .is_ok();
+    if !udp_ok {
+        eprintln!("SKIP: UDP が使えない環境のため WebRTC メディアテストを省略");
+        return;
+    }
+    let url = start_server().await;
+    let mut a = join_room(&url, "VOICE1", "あお", local_config())
+        .await
+        .unwrap();
+    let b = join_room(&url, "VOICE1", "友達", local_config())
+        .await
+        .unwrap();
+
+    // B が画面共有を開始し、音声と画面を送り続ける
+    b.set_sharing(true, ScreenShareProfile::HD_60);
+    let (w, h) = (640u32, 360u32);
+    let mut frame = vec![0u8; (w * h * 4) as usize];
+    for px in frame.chunks_exact_mut(4) {
+        px.copy_from_slice(&[40, 160, 90, 255]);
+    }
+    let sender = tokio::spawn(async move {
+        let b = b;
+        for i in 0..200 {
+            // 440Hz サイン波 20ms
+            let pcm: Vec<i16> = (0..960)
+                .map(|n| {
+                    (((i * 960 + n) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin()
+                        * 12_000.0) as i16
+                })
+                .collect();
+            b.send_audio_pcm(pcm);
+            b.send_screen_bgra(frame.clone(), w, h);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        b
+    });
+
+    let mut got_audio = false;
+    let mut got_video = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline && !(got_audio && got_video) {
+        match tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await {
+            Ok(Some(CallEvent::RemoteAudio { pcm, .. })) => {
+                if pcm.iter().any(|s| s.abs() > 500) {
+                    got_audio = true;
+                }
+            }
+            Ok(Some(CallEvent::RemoteVideo { annexb, .. })) => {
+                if annexb.len() > 10 {
+                    // 受信した H.264 が実際にデコードできることも確認
+                    let mut dec = kotori_client::media::H264Decoder::new().unwrap();
+                    if dec.decode_rgba(&annexb).is_some() {
+                        got_video = true;
+                    }
+                }
+            }
+            Ok(Some(other)) => eprintln!("event: {other:?}"),
+            _ => {}
+        }
+    }
+    let b = sender.await.unwrap();
+    assert!(got_audio, "相手の音声が届かなかった");
+    assert!(got_video, "相手の画面（デコード可能なH.264）が届かなかった");
+    b.leave();
+    a.leave();
+}

@@ -1,0 +1,632 @@
+//! Kotori Call クライアント共通層（Windows / Android 共通）。
+//!
+//! - シグナリングサーバーへ WebSocket 接続し、部屋へ入る
+//! - 参加者全員と WebRTC P2P mesh でつながる（後から入った側が offer）
+//! - 音声は Opus 48kHz モノラル 32kbps、画面は H.264 最大60fps
+//!
+//! UI 側は [`CallHandle`] へ PCM / BGRA フレームを渡し、
+//! [`CallEvent`] で相手の音声・画面・参加者変化を受け取るだけ。
+
+pub mod media;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use kotori_core::session::{CallSession, SessionAction};
+use kotori_core::{DeviceTier, ScreenShareProfile};
+use kotori_protocol::{ClientMessage, PeerId, PeerInfo, ServerMessage, SignalPayload};
+use media::{FramePacer, H264Depacketizer, H264Encoder, OpusDecoder, OpusEncoder};
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
+use webrtc::api::APIBuilder;
+use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::registry::Registry;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
+use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use webrtc::track::track_local::TrackLocal;
+
+pub use kotori_core::ScreenShareProfile as ShareProfile;
+
+/// 接続設定。ICE サーバーは STUN が既定（NAT 越えできない環境では TURN を足す）。
+#[derive(Debug, Clone)]
+pub struct CallConfig {
+    pub ice_servers: Vec<String>,
+    pub tier: DeviceTier,
+}
+
+impl Default for CallConfig {
+    fn default() -> Self {
+        Self {
+            ice_servers: vec!["stun:stun.l.google.com:19302".to_string()],
+            tier: DeviceTier::Modest,
+        }
+    }
+}
+
+/// UI へ通知する出来事。
+#[derive(Debug)]
+pub enum CallEvent {
+    Joined {
+        peer_id: PeerId,
+        peers: Vec<PeerInfo>,
+    },
+    PeerJoined(PeerInfo),
+    PeerLeft(PeerId),
+    PeerState(PeerInfo),
+    /// 相手の音声（48kHz モノラル PCM、20ms分）。
+    RemoteAudio {
+        from: PeerId,
+        pcm: Vec<i16>,
+    },
+    /// 相手の画面（H.264 Annex B、1フレーム分）。
+    RemoteVideo {
+        from: PeerId,
+        annexb: Vec<u8>,
+    },
+    PeerConnected(PeerId),
+    Error(String),
+    Disconnected,
+}
+
+enum Command {
+    SetMuted(bool),
+    SetSharing(bool, ScreenShareProfile),
+    AudioPcm(Vec<i16>),
+    ScreenBgra {
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Leave,
+}
+
+/// 通話中の操作ハンドル。イベントは `events` から受け取る。
+pub struct CallHandle {
+    cmd: mpsc::UnboundedSender<Command>,
+    pub events: mpsc::UnboundedReceiver<CallEvent>,
+    pub peer_id: PeerId,
+    pub peers: Vec<PeerInfo>,
+}
+
+impl CallHandle {
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.cmd.send(Command::SetMuted(muted));
+    }
+
+    pub fn set_sharing(&self, sharing: bool, profile: ScreenShareProfile) {
+        let _ = self.cmd.send(Command::SetSharing(sharing, profile));
+    }
+
+    /// マイク PCM（48kHz モノラル）を渡す。20ms 単位に切って送る。
+    pub fn send_audio_pcm(&self, pcm: Vec<i16>) {
+        let _ = self.cmd.send(Command::AudioPcm(pcm));
+    }
+
+    /// 画面フレーム（BGRA）を渡す。60fps 上限で間引かれる。
+    pub fn send_screen_bgra(&self, data: Vec<u8>, width: u32, height: u32) {
+        let _ = self.cmd.send(Command::ScreenBgra {
+            data,
+            width,
+            height,
+        });
+    }
+
+    pub fn leave(&self) {
+        let _ = self.cmd.send(Command::Leave);
+    }
+}
+
+/// シグナリングサーバーへ接続して部屋に入る。
+/// `server_url` は `ws://host:8080/ws` 形式。
+pub async fn join_room(
+    server_url: &str,
+    room_code: &str,
+    display_name: &str,
+    config: CallConfig,
+) -> Result<CallHandle, String> {
+    let join_msg = CallSession::join_message(room_code, display_name).map_err(|e| e.to_string())?;
+    let (ws, _) = tokio_tungstenite::connect_async(server_url)
+        .await
+        .map_err(|e| format!("シグナリングサーバーへ接続できません: {e}"))?;
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (joined_tx, joined_rx) = oneshot::channel();
+    tokio::spawn(run_actor(ws, join_msg, config, cmd_rx, event_tx, joined_tx));
+    let (peer_id, peers) = tokio::time::timeout(Duration::from_secs(15), joined_rx)
+        .await
+        .map_err(|_| "入室がタイムアウトしました".to_string())?
+        .map_err(|_| "接続が切れました".to_string())??;
+    Ok(CallHandle {
+        cmd: cmd_tx,
+        events: event_rx,
+        peer_id,
+        peers,
+    })
+}
+
+struct PeerConn {
+    pc: Arc<RTCPeerConnection>,
+    audio_track: Arc<TrackLocalStaticSample>,
+    video_track: Arc<TrackLocalStaticSample>,
+    remote_set: bool,
+    pending_ice: Vec<RTCIceCandidateInit>,
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn run_actor(
+    ws: WsStream,
+    join_msg: ClientMessage,
+    config: CallConfig,
+    mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+    events: mpsc::UnboundedSender<CallEvent>,
+    joined_tx: oneshot::Sender<Result<(PeerId, Vec<PeerInfo>), String>>,
+) {
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let send = |msg: &ClientMessage| serde_json::to_string(msg).unwrap_or_default();
+    if ws_tx
+        .send(Message::Text(send(&join_msg).into()))
+        .await
+        .is_err()
+    {
+        let _ = joined_tx.send(Err("入室メッセージを送れませんでした".into()));
+        return;
+    }
+
+    let api = match build_api() {
+        Ok(api) => Arc::new(api),
+        Err(e) => {
+            let _ = joined_tx.send(Err(e));
+            return;
+        }
+    };
+
+    let mut session = CallSession::new();
+    let mut peers: HashMap<PeerId, PeerConn> = HashMap::new();
+    let mut joined_tx = Some(joined_tx);
+    let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<(PeerId, SignalPayload)>();
+
+    let mut muted = false;
+    let mut sharing = false;
+    let mut pacer = FramePacer::new(config.tier.initial_profile());
+    let mut opus_enc = OpusEncoder::new().ok();
+    let mut pcm_buffer: Vec<i16> = Vec::new();
+    let mut h264_enc: Option<H264Encoder> = None;
+
+    loop {
+        tokio::select! {
+            incoming = ws_rx.next() => {
+                let Some(Ok(Message::Text(text))) = incoming else {
+                    let _ = events.send(CallEvent::Disconnected);
+                    break;
+                };
+                let Ok(msg) = serde_json::from_str::<ServerMessage>(&text) else { continue };
+                if let ServerMessage::Joined { peer_id, peers: existing, .. } = &msg {
+                    if let Some(tx) = joined_tx.take() {
+                        let _ = tx.send(Ok((peer_id.clone(), existing.clone())));
+                    }
+                    let _ = events.send(CallEvent::Joined {
+                        peer_id: peer_id.clone(),
+                        peers: existing.clone(),
+                    });
+                }
+                if let ServerMessage::Error { message, .. } = &msg {
+                    if let Some(tx) = joined_tx.take() {
+                        let _ = tx.send(Err(message.clone()));
+                    }
+                }
+                if std::env::var("KOTORI_DEBUG").is_ok() {
+                    eprintln!("[client] server msg: {msg:?}");
+                }
+                for action in session.handle(msg) {
+                    handle_action(
+                        action, &api, &config, &mut peers, &ice_tx, &events, &mut ws_tx,
+                    ).await;
+                }
+            }
+            Some((to, payload)) = ice_rx.recv() => {
+                let msg = ClientMessage::Signal { to, payload };
+                let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(Command::SetMuted(m)) => {
+                        muted = m;
+                        if m { pcm_buffer.clear(); }
+                        if let Some(msg) = session.set_muted(m) {
+                            let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                        }
+                    }
+                    Some(Command::SetSharing(s, profile)) => {
+                        sharing = s;
+                        pacer.set_profile(profile);
+                        if s && h264_enc.as_ref().map(|e| e.profile()) != Some(pacer.profile()) {
+                            h264_enc = H264Encoder::new(pacer.profile()).ok();
+                        }
+                        if let Some(msg) = session.set_sharing(s) {
+                            let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                        }
+                    }
+                    Some(Command::AudioPcm(pcm)) => {
+                        if muted || peers.is_empty() { continue; }
+                        pcm_buffer.extend_from_slice(&pcm);
+                        while pcm_buffer.len() >= media::OPUS_FRAME_SAMPLES {
+                            let frame: Vec<i16> = pcm_buffer.drain(..media::OPUS_FRAME_SAMPLES).collect();
+                            let Some(enc) = opus_enc.as_mut() else { break };
+                            let Ok(packet) = enc.encode(&frame) else { continue };
+                            let sample = webrtc::media::Sample {
+                                data: bytes::Bytes::from(packet),
+                                duration: Duration::from_millis(20),
+                                ..Default::default()
+                            };
+                            for peer in peers.values() {
+                                let _ = peer.audio_track.write_sample(&sample).await;
+                            }
+                        }
+                    }
+                    Some(Command::ScreenBgra { data, width, height }) => {
+                        if !sharing || peers.is_empty() { continue; }
+                        if !pacer.should_send(Instant::now()) { continue; }
+                        if h264_enc.as_ref().map(|e| e.profile()) != Some(pacer.profile()) {
+                            h264_enc = H264Encoder::new(pacer.profile()).ok();
+                        }
+                        let Some(enc) = h264_enc.as_mut() else { continue };
+                        match enc.encode_bgra(&data, width, height) {
+                            Ok(annexb) if !annexb.is_empty() => {
+                                let sample = webrtc::media::Sample {
+                                    data: bytes::Bytes::from(annexb),
+                                    duration: Duration::from_secs_f64(
+                                        1.0 / pacer.profile().max_fps as f64,
+                                    ),
+                                    ..Default::default()
+                                };
+                                for peer in peers.values() {
+                                    let _ = peer.video_track.write_sample(&sample).await;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => { let _ = events.send(CallEvent::Error(e)); }
+                        }
+                    }
+                    Some(Command::Leave) | None => {
+                        let msg = session.leave();
+                        let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    for (_, peer) in peers.drain() {
+        let _ = peer.pc.close().await;
+    }
+    let _ = ws_tx.close().await;
+}
+
+fn build_api() -> Result<webrtc::api::API, String> {
+    let mut media_engine = MediaEngine::default();
+    media_engine
+        .register_default_codecs()
+        .map_err(|e| e.to_string())?;
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)
+        .map_err(|e| e.to_string())?;
+    // mDNS 候補は名前解決できない環境で接続を遅らせるため無効化し、
+    // 実IPの host / srflx 候補でつなぐ（軽さ・確実さ優先）。
+    let mut setting_engine = webrtc::api::setting_engine::SettingEngine::default();
+    setting_engine.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
+    // 同じPC同士（2窓テスト等）でもつながるよう loopback 候補も含める。
+    setting_engine.set_include_loopback_candidate(true);
+    Ok(APIBuilder::new()
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .with_setting_engine(setting_engine)
+        .build())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_action(
+    action: SessionAction,
+    api: &Arc<webrtc::api::API>,
+    config: &CallConfig,
+    peers: &mut HashMap<PeerId, PeerConn>,
+    ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
+    events: &mpsc::UnboundedSender<CallEvent>,
+    ws_tx: &mut futures_util::stream::SplitSink<WsStream, Message>,
+) {
+    match action {
+        SessionAction::CreateOffer { to } => {
+            if let Err(e) = start_offer(api, config, peers, ice_tx, events, ws_tx, &to).await {
+                let _ = events.send(CallEvent::Error(e));
+            }
+        }
+        SessionAction::DeliverSignal { from, payload } => {
+            if let Err(e) =
+                deliver_signal(api, config, peers, ice_tx, events, ws_tx, &from, payload).await
+            {
+                let _ = events.send(CallEvent::Error(e));
+            }
+        }
+        SessionAction::PeerJoined { peer } => {
+            let _ = events.send(CallEvent::PeerJoined(peer));
+        }
+        SessionAction::ClosePeer { peer_id } => {
+            if let Some(peer) = peers.remove(&peer_id) {
+                let _ = peer.pc.close().await;
+            }
+            let _ = events.send(CallEvent::PeerLeft(peer_id));
+        }
+        SessionAction::PeerStateChanged { peer } => {
+            let _ = events.send(CallEvent::PeerState(peer));
+        }
+        SessionAction::ShowError { message } => {
+            let _ = events.send(CallEvent::Error(message));
+        }
+    }
+}
+
+async fn create_peer(
+    api: &Arc<webrtc::api::API>,
+    config: &CallConfig,
+    peer_id: &PeerId,
+    ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
+    events: &mpsc::UnboundedSender<CallEvent>,
+) -> Result<PeerConn, String> {
+    let pc = Arc::new(
+        api.new_peer_connection(RTCConfiguration {
+            ice_servers: vec![RTCIceServer {
+                urls: config.ice_servers.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?,
+    );
+
+    // 音声・画面トラックは最初から両方付ける（共有開始時の再交渉を避ける）。
+    let audio_track = Arc::new(TrackLocalStaticSample::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48_000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            ..Default::default()
+        },
+        "audio".to_owned(),
+        "kotori-call".to_owned(),
+    ));
+    let video_track = Arc::new(TrackLocalStaticSample::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90_000,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+                .to_owned(),
+            ..Default::default()
+        },
+        "video".to_owned(),
+        "kotori-call".to_owned(),
+    ));
+    pc.add_track(audio_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+        .map_err(|e| e.to_string())?;
+    pc.add_track(video_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let ice_tx = ice_tx.clone();
+    let to = peer_id.clone();
+    pc.on_ice_candidate(Box::new(move |candidate| {
+        let ice_tx = ice_tx.clone();
+        let to = to.clone();
+        Box::pin(async move {
+            if let Some(candidate) = candidate {
+                if let Ok(init) = candidate.to_json() {
+                    let _ = ice_tx.send((
+                        to,
+                        SignalPayload::IceCandidate {
+                            candidate: init.candidate,
+                            sdp_mid: init.sdp_mid,
+                            sdp_mline_index: init.sdp_mline_index,
+                        },
+                    ));
+                }
+            }
+        })
+    }));
+
+    let events_state = events.clone();
+    let id_state = peer_id.clone();
+    pc.on_peer_connection_state_change(Box::new(move |state| {
+        let events = events_state.clone();
+        let id = id_state.clone();
+        Box::pin(async move {
+            if std::env::var("KOTORI_DEBUG").is_ok() {
+                eprintln!("[client] pc state {id}: {state:?}");
+            }
+            if state == RTCPeerConnectionState::Connected {
+                let _ = events.send(CallEvent::PeerConnected(id));
+            }
+        })
+    }));
+
+    let events_track = events.clone();
+    let from = peer_id.clone();
+    pc.on_track(Box::new(move |track, _, _| {
+        let events = events_track.clone();
+        let from = from.clone();
+        Box::pin(async move {
+            tokio::spawn(async move {
+                let mut opus_dec = OpusDecoder::new().ok();
+                let mut depacketizer = H264Depacketizer::new();
+                while let Ok((packet, _)) = track.read_rtp().await {
+                    match track.kind() {
+                        RTPCodecType::Audio => {
+                            if let Some(dec) = opus_dec.as_mut() {
+                                if let Ok(pcm) = dec.decode(&packet.payload) {
+                                    let _ = events.send(CallEvent::RemoteAudio {
+                                        from: from.clone(),
+                                        pcm,
+                                    });
+                                }
+                            }
+                        }
+                        RTPCodecType::Video => {
+                            if let Some(annexb) = depacketizer.push(
+                                &packet.payload,
+                                packet.header.timestamp,
+                                packet.header.marker,
+                            ) {
+                                let _ = events.send(CallEvent::RemoteVideo {
+                                    from: from.clone(),
+                                    annexb,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        })
+    }));
+
+    Ok(PeerConn {
+        pc,
+        audio_track,
+        video_track,
+        remote_set: false,
+        pending_ice: Vec::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_offer(
+    api: &Arc<webrtc::api::API>,
+    config: &CallConfig,
+    peers: &mut HashMap<PeerId, PeerConn>,
+    ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
+    events: &mpsc::UnboundedSender<CallEvent>,
+    ws_tx: &mut futures_util::stream::SplitSink<WsStream, Message>,
+    to: &PeerId,
+) -> Result<(), String> {
+    if !peers.contains_key(to) {
+        let peer = create_peer(api, config, to, ice_tx, events).await?;
+        peers.insert(to.clone(), peer);
+    }
+    let peer = &peers[to];
+    let offer = peer
+        .pc
+        .create_offer(None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let sdp = media::munge_sdp(&offer.sdp, config.tier.initial_profile());
+    peer.pc
+        .set_local_description(offer)
+        .await
+        .map_err(|e| e.to_string())?;
+    send_signal(ws_tx, to, SignalPayload::Offer { sdp }).await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_signal(
+    api: &Arc<webrtc::api::API>,
+    config: &CallConfig,
+    peers: &mut HashMap<PeerId, PeerConn>,
+    ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
+    events: &mpsc::UnboundedSender<CallEvent>,
+    ws_tx: &mut futures_util::stream::SplitSink<WsStream, Message>,
+    from: &PeerId,
+    payload: SignalPayload,
+) -> Result<(), String> {
+    match payload {
+        SignalPayload::Offer { sdp } => {
+            if !peers.contains_key(from) {
+                let peer = create_peer(api, config, from, ice_tx, events).await?;
+                peers.insert(from.clone(), peer);
+            }
+            let peer = peers.get_mut(from).unwrap();
+            peer.pc
+                .set_remote_description(
+                    RTCSessionDescription::offer(sdp).map_err(|e| e.to_string())?,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            peer.remote_set = true;
+            flush_ice(peer).await;
+            let answer = peer
+                .pc
+                .create_answer(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let sdp = media::munge_sdp(&answer.sdp, config.tier.initial_profile());
+            peer.pc
+                .set_local_description(answer)
+                .await
+                .map_err(|e| e.to_string())?;
+            send_signal(ws_tx, from, SignalPayload::Answer { sdp }).await;
+        }
+        SignalPayload::Answer { sdp } => {
+            if let Some(peer) = peers.get_mut(from) {
+                peer.pc
+                    .set_remote_description(
+                        RTCSessionDescription::answer(sdp).map_err(|e| e.to_string())?,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                peer.remote_set = true;
+                flush_ice(peer).await;
+            }
+        }
+        SignalPayload::IceCandidate {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        } => {
+            if let Some(peer) = peers.get_mut(from) {
+                let init = RTCIceCandidateInit {
+                    candidate,
+                    sdp_mid,
+                    sdp_mline_index,
+                    username_fragment: None,
+                };
+                if peer.remote_set {
+                    let _ = peer.pc.add_ice_candidate(init).await;
+                } else {
+                    peer.pending_ice.push(init);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn flush_ice(peer: &mut PeerConn) {
+    for init in peer.pending_ice.drain(..) {
+        let _ = peer.pc.add_ice_candidate(init).await;
+    }
+}
+
+async fn send_signal(
+    ws_tx: &mut futures_util::stream::SplitSink<WsStream, Message>,
+    to: &PeerId,
+    payload: SignalPayload,
+) {
+    let msg = ClientMessage::Signal {
+        to: to.clone(),
+        payload,
+    };
+    if let Ok(text) = serde_json::to_string(&msg) {
+        let _ = ws_tx.send(Message::Text(text.into())).await;
+    }
+}

@@ -4,6 +4,7 @@ members = [
     "crates/kotori-protocol",
     "crates/kotori-core",
     "crates/kotori-signaling",
+    "crates/kotori-client",
     "crates/kotori-android",
     "apps/kotori-windows",
 ]
@@ -13,6 +14,7 @@ default-members = [
     "crates/kotori-protocol",
     "crates/kotori-core",
     "crates/kotori-signaling",
+    "crates/kotori-client",
 ]
 
 [workspace.package]
