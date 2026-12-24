@@ -22,7 +22,14 @@ cargo install cargo-ndk --locked
 
 # opus (audiopus_sys) は CMake でビルドされるため、Android ツールチェーンを明示する
 # （指定しないとホスト向けにビルドされて arm64 リンクで失敗する）。
-export CMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+# NDK toolchain は環境変数ではなく CMake 変数 ANDROID_ABI を見る。
+# 既定だと armv7 になり aarch64 と衝突するので、ラッパーで固定する。
+cat > /tmp/kotori-android-toolchain.cmake <<EOF
+set(ANDROID_ABI arm64-v8a)
+set(ANDROID_PLATFORM android-28)
+include("$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake")
+EOF
+export CMAKE_TOOLCHAIN_FILE=/tmp/kotori-android-toolchain.cmake
 export ANDROID_ABI="arm64-v8a"
 export ANDROID_PLATFORM="android-28"
 export CMAKE_POLICY_VERSION_MINIMUM="3.5"
@@ -41,6 +48,8 @@ run_logged() {
   tail -n 20 "$log"
 }
 
+# rust-cache に残った古い CMake キャッシュ（armv7 既定）が ABI を固定するため消す
+rm -rf target/aarch64-linux-android/release/build/audiopus_sys*
 run_logged cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p kotori-android
 
 run_logged gradle -p android assembleDebug --stacktrace

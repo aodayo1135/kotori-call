@@ -116,6 +116,8 @@ async fn voice_and_screen_flow_between_peers() {
     let mut got_audio = false;
     let mut got_video = false;
     let mut seen: Vec<String> = Vec::new();
+    let mut video_events = 0usize;
+    let mut video_bytes = 0usize;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline && !(got_audio && got_video) {
         match tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await {
@@ -125,6 +127,8 @@ async fn voice_and_screen_flow_between_peers() {
                 }
             }
             Ok(Some(CallEvent::RemoteVideo { annexb, .. })) => {
+                video_events += 1;
+                video_bytes += annexb.len();
                 if annexb.len() > 10 && decoder.decode_rgba(&annexb).is_some() {
                     got_video = true;
                 }
@@ -135,7 +139,7 @@ async fn voice_and_screen_flow_between_peers() {
     }
     if !(got_audio && got_video) {
         eprintln!(
-            "::error::media test got_audio={got_audio} got_video={got_video} events={seen:?}"
+            "::error::media test got_audio={got_audio} got_video={got_video} video_events={video_events} video_bytes={video_bytes} events={seen:?}"
         );
     }
     let b = sender.await.unwrap();

@@ -159,6 +159,7 @@ pub fn scale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
 pub struct H264Encoder {
     inner: openh264::encoder::Encoder,
     profile: ScreenShareProfile,
+    frames_since_keyframe: u32,
 }
 
 impl H264Encoder {
@@ -174,7 +175,11 @@ impl H264Encoder {
             config,
         )
         .map_err(|e| e.to_string())?;
-        Ok(Self { inner, profile })
+        Ok(Self {
+            inner,
+            profile,
+            frames_since_keyframe: 0,
+        })
     }
 
     pub fn profile(&self) -> ScreenShareProfile {
@@ -191,6 +196,13 @@ impl H264Encoder {
         let scaled = scale_bgra(bgra, width, height, dw, dh);
         let source = openh264::formats::BgraSliceU8::new(&scaled, (dw as usize, dh as usize));
         let yuv = openh264::formats::YUVBuffer::from_rgb_source(source);
+        // 接続直後やパケットロス後でも復帰できるよう、約2秒ごとに
+        // キーフレーム（SPS/PPS+IDR）を出す。
+        self.frames_since_keyframe += 1;
+        if self.frames_since_keyframe >= self.profile.max_fps.max(1) * 2 {
+            self.inner.force_intra_frame();
+            self.frames_since_keyframe = 0;
+        }
         let bitstream = self.inner.encode(&yuv).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         bitstream.write_vec(&mut out);
