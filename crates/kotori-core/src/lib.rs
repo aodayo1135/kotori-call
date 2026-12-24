@@ -9,6 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod session;
+
 /// 画面共有の絶対上限。60fpsしか出ないPCでも無理をしないための上限でもある。
 pub const MAX_SCREEN_FPS: u32 = 60;
 /// 音声は Opus 48kHz モノラル想定。会話用途なら 32kbps で十分軽い。
