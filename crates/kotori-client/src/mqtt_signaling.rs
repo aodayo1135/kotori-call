@@ -173,7 +173,7 @@ fn mqtt_publish_packet(packet_id: u16, topic: &str, payload: &[u8], retain: bool
 
 #[derive(Debug, PartialEq)]
 enum MqttPacket {
-    ConnAck,
+    ConnAck(u8),
     Publish {
         topic: String,
         payload: Vec<u8>,
@@ -209,7 +209,7 @@ fn parse_packet(buf: &mut Vec<u8>) -> Option<MqttPacket> {
     let header = buf[0];
     let body: Vec<u8> = buf.drain(..idx + remaining).skip(idx).collect();
     match header >> 4 {
-        2 => Some(MqttPacket::ConnAck),
+        2 => Some(MqttPacket::ConnAck(body.get(1).copied().unwrap_or(0xff))),
         3 => {
             if body.len() < 2 {
                 return Some(MqttPacket::Other);
@@ -323,7 +323,8 @@ async fn run_mqtt(
     let mut buf: Vec<u8> = Vec::new();
     let mut joined = false;
     // retained presence を集める猶予。ここで先行ピアを確定してから自分を出す。
-    let join_deadline = Instant::now() + Duration::from_millis(900);
+    let mut join_deadline = Instant::now() + Duration::from_secs(10);
+    let mut connacked = false;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
     heartbeat.tick().await;
     let mut ping = tokio::time::interval(Duration::from_secs(20));
@@ -348,7 +349,7 @@ async fn run_mqtt(
 
     loop {
         // 入室確定（猶予経過後）: 満員ならエラー、そうでなければ自分を出して Joined。
-        if !joined && Instant::now() >= join_deadline {
+        if !joined && connacked && Instant::now() >= join_deadline {
             let fresh: Vec<PeerInfo> = peers.values().map(|(p, _)| p.clone()).collect();
             if fresh.len() >= MAX_PEERS_PER_ROOM {
                 let _ = in_tx.send(ServerMessage::Error {
@@ -393,7 +394,23 @@ async fn run_mqtt(
                 buf.extend_from_slice(&data);
                 while let Some(packet) = parse_packet(&mut buf) {
                     match packet {
-                        MqttPacket::ConnAck | MqttPacket::Other => {}
+                        MqttPacket::ConnAck(code) => {
+                            if code != 0 {
+                                let _ = in_tx.send(ServerMessage::Error {
+                                    code: "broker_refused".into(),
+                                    message: format!(
+                                        "公開ブローカーに接続を拒否されました (code {code})"
+                                    ),
+                                });
+                                return;
+                            }
+                            if !connacked {
+                                connacked = true;
+                                // retained presence を集める猶予は接続成立後から数える。
+                                join_deadline = Instant::now() + Duration::from_millis(900);
+                            }
+                        }
+                        MqttPacket::Other => {}
                         MqttPacket::Publish { topic, payload, packet_id, retain } => {
                             if let Some(id) = packet_id {
                                 let ack = encode_packet(0x40, &id.to_be_bytes());
