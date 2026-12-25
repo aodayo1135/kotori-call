@@ -303,13 +303,8 @@ async fn run_mqtt(
     if ws_tx.send(Message::Binary(connect.into())).await.is_err() {
         return;
     }
-    let subscribe = mqtt_subscribe_packet(
-        next_id(),
-        &[presence_wildcard.as_str(), signal_topic.as_str()],
-    );
-    if ws_tx.send(Message::Binary(subscribe.into())).await.is_err() {
-        return;
-    }
+    // SUBSCRIBE は CONNACK 受信後に送る（認証完了前のパイプライン送信を
+    // ブローカーが捨てる場合があるため）。
 
     let mut me = PeerInfo {
         peer_id: my_id.clone(),
@@ -325,7 +320,7 @@ async fn run_mqtt(
     // retained presence を集める猶予。ここで先行ピアを確定してから自分を出す。
     let mut join_deadline = Instant::now() + Duration::from_secs(10);
     let mut connacked = false;
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(3));
     heartbeat.tick().await;
     let mut ping = tokio::time::interval(Duration::from_secs(20));
     ping.tick().await;
@@ -406,8 +401,19 @@ async fn run_mqtt(
                             }
                             if !connacked {
                                 connacked = true;
-                                // retained presence を集める猶予は接続成立後から数える。
-                                join_deadline = Instant::now() + Duration::from_millis(900);
+                                let subscribe = mqtt_subscribe_packet(
+                                    next_id(),
+                                    &[presence_wildcard.as_str(), signal_topic.as_str()],
+                                );
+                                if ws_tx
+                                    .send(Message::Binary(subscribe.into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                // retained presence を集める猶予は購読後から数える。
+                                join_deadline = Instant::now() + Duration::from_millis(1500);
                             }
                         }
                         MqttPacket::Other => {}

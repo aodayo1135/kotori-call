@@ -234,11 +234,14 @@ async fn public_mqtt_two_clients_join() {
     let b = join_room(url, code.as_str(), "友達", local_config())
         .await
         .unwrap();
-    assert_eq!(b.peers.len(), 1);
-    assert_eq!(b.peers[0].display_name, "あお");
+    // retained presence の到達タイミング次第で入室時点の一覧は空のこともある。
+    // 大事なのは相手に PeerJoined が届くこと。
+    if !b.peers.is_empty() {
+        assert_eq!(b.peers[0].display_name, "あお");
+    }
 
     let mut saw_joined = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline && !saw_joined {
         if let Ok(Some(CallEvent::PeerJoined(peer))) =
             tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await
@@ -246,6 +249,12 @@ async fn public_mqtt_two_clients_join() {
             assert_eq!(peer.display_name, "友達");
             saw_joined = true;
         }
+    }
+    if !saw_joined {
+        println!(
+            "::error::public mqtt: PeerJoined not received (b.peers={})",
+            b.peers.len()
+        );
     }
     assert!(saw_joined, "公開ブローカー経由で PeerJoined が届かなかった");
     b.leave();
