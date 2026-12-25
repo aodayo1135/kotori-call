@@ -98,7 +98,31 @@ final class CallViewModel: ObservableObject {
         statusText = NativeBridge.statusText
     }
 
+    /// クリップボードの招待文からサーバーURLとルームコードを読み取る。
+    func pasteInvite() {
+        let text = UIPasteboard.general.string ?? ""
+        guard let serverRange = text.range(of: "wss?://[^\\s、。]+", options: .regularExpression) else {
+            message = "招待文からサーバーとコードを読み取れませんでした"
+            return
+        }
+        let server = String(text[serverRange])
+        let rest = text.replacingOccurrences(of: server, with: " ")
+        let words = rest.components(separatedBy: CharacterSet.alphanumerics.inverted)
+        guard let code = words.first(where: { word in
+            (4...8).contains(word.count)
+                && word.contains(where: { $0.isNumber })
+                && word.contains(where: { $0.isUppercase })
+        }) else {
+            message = "招待文からサーバーとコードを読み取れませんでした"
+            return
+        }
+        serverURL = server
+        roomCode = code.uppercased()
+        message = "招待を読み取りました。「部屋に入る」を押してね"
+    }
+
     /// 招待文（サーバーURL＋コード）をコピーする。
+
     func copyInvite() {
         UIPasteboard.general.string = """
             Kotori Call 招待

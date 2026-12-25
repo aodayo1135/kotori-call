@@ -50,6 +50,7 @@ class MainActivity : Activity() {
     private lateinit var createButton: Button
     private lateinit var roomCodeLabel: TextView
     private lateinit var copyButton: Button
+    private lateinit var pasteInviteButton: Button
     private lateinit var joinButton: Button
     private lateinit var leaveButton: Button
     private lateinit var muteButton: Button
@@ -129,6 +130,11 @@ class MainActivity : Activity() {
             hint = "表示名"
             setSingleLine(true)
         }
+        pasteInviteButton = Button(this).apply {
+            text = "招待文を貼り付け（サーバーとコードを自動入力）"
+            setOnClickListener { onPasteInviteClicked() }
+        }
+        root.addView(pasteInviteButton)
         root.addView(serverInput)
         root.addView(roomInput)
         root.addView(nameInput)
@@ -325,7 +331,30 @@ class MainActivity : Activity() {
         toast("招待文をコピーしました")
     }
 
+    /** クリップボードの招待文からサーバーURLとルームコードを読み取る。 */
+    private fun onPasteInviteClicked() {
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+        val server = Regex("wss?://[^\\s、。]+").find(text)?.value
+        val rest = if (server != null) text.replace(server, " ") else text
+        val code = Regex("[A-Za-z0-9]{4,8}").findAll(rest)
+            .map { it.value }
+            .firstOrNull { w ->
+                w.any { it.isDigit() } && w.any { it.isUpperCase() } &&
+                    !w.equals("Kotori", ignoreCase = true)
+            }
+        if (server != null && code != null) {
+            serverInput.setText(server)
+            roomInput.setText(code.uppercase())
+            toast("招待を読み取りました。「部屋に入る」を押してね")
+        } else {
+            toast("招待文からサーバーとコードを読み取れませんでした")
+        }
+        updateButtons()
+    }
+
     private fun copyInvite() {
+
         val code = roomInput.text.toString().trim()
         if (code.isEmpty()) return
         val serverUrl = serverInput.text.toString().trim()

@@ -59,6 +59,9 @@ struct ContentView: View {
                 fieldLabel("表示名")
                 TextField("名前（友達に見えるよ）", text: $model.displayName)
                     .textFieldStyle(KotoriFieldStyle())
+                Button("招待文を貼り付け（サーバーとコードを自動入力）") {
+                    model.pasteInvite()
+                }
                 fieldLabel("サーバーURL")
                 TextField("ws://100.x.x.x:8080/ws", text: $model.serverURL)
                     .textFieldStyle(KotoriFieldStyle())

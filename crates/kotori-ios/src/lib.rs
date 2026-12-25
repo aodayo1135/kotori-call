@@ -44,6 +44,7 @@ struct Shared {
     peers: Vec<PeerInfo>,
     connected: Vec<PeerId>,
     self_speaking: bool,
+    self_level: f32,
     speaking: Vec<PeerId>,
     muted: bool,
     sharing: bool,
@@ -63,6 +64,7 @@ impl Shared {
             peers: Vec::new(),
             connected: Vec::new(),
             self_speaking: false,
+            self_level: 0.0,
             speaking: Vec::new(),
             muted: false,
             sharing: false,
@@ -79,6 +81,7 @@ impl Shared {
         self.peers.clear();
         self.connected.clear();
         self.self_speaking = false;
+        self.self_level = 0.0;
         self.speaking.clear();
         self.muted = false;
         self.sharing = false;
@@ -103,6 +106,10 @@ impl Shared {
         };
         if self.muted {
             me.push_str("・ミュート中");
+        } else {
+            // 音量メーター（マイクが届いているか目で分かる）
+            let bars = (self.self_level * 8.0).round() as usize;
+            me.push_str(&format!(" 🎙{}", "▮".repeat(bars.min(8))));
         }
         if self.sharing {
             me.push_str("・画面共有中");
@@ -197,7 +204,9 @@ async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>)
                 shared.self_id = peer_id;
                 shared.peers = peers;
                 shared.self_speaking = false;
+                shared.self_level = 0.0;
                 shared.speaking.clear();
+                shared.connected.clear();
                 shared.note.clear();
             }
             CallEvent::PeerJoined(peer) => {
@@ -263,6 +272,18 @@ async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>)
             }
             CallEvent::Error(message) => {
                 lock_shared().note = format!("エラー: {message}");
+            }
+            CallEvent::SelfLevel(level) => {
+                lock_shared().self_level = level;
+            }
+            CallEvent::Reconnecting { attempt, delay_secs } => {
+                let mut shared = lock_shared();
+                shared.self_speaking = false;
+                shared.self_level = 0.0;
+                shared.connected.clear();
+                shared.note = format!(
+                    "切断されました。自動で再接続します…（{attempt}回目、{delay_secs}秒後）"
+                );
             }
             CallEvent::Disconnected => {
                 lock_shared().reset("切断されました");

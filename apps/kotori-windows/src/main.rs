@@ -16,7 +16,7 @@ use kotori_core::{
     is_tailscale_ipv4, pick_invite_ipv4, AdaptiveController, DeviceTier, InviteKind,
     ScreenShareProfile,
 };
-use kotori_protocol::{PeerInfo, RoomCode};
+use kotori_protocol::{Invite, PeerInfo, RoomCode};
 
 /// 内蔵シグナリングサーバーのポート（「部屋を作る」用）。
 const HOST_PORT: u16 = 8080;
@@ -159,6 +159,7 @@ enum UiEvent {
     PeerLeft(String),
     PeerState(PeerInfo),
     SelfSpeaking(bool),
+    SelfLevel(f32),
     PeerSpeaking(String, bool),
     RemoteVideo(u32, u32, Vec<u8>),
     Status(String),
@@ -194,6 +195,8 @@ struct KotoriApp {
     status: String,
     peers: BTreeMap<String, PeerInfo>,
     self_speaking: bool,
+    self_level: f32,
+    invite_paste: String,
     speaking_peers: HashSet<String>,
     cmd_tx: Sender<UiCommand>,
     event_rx: Receiver<UiEvent>,
@@ -235,6 +238,8 @@ impl Default for KotoriApp {
             status: "未接続".into(),
             peers: BTreeMap::new(),
             self_speaking: false,
+            self_level: 0.0,
+            invite_paste: String::new(),
             speaking_peers: HashSet::new(),
             cmd_tx,
             event_rx,
@@ -462,6 +467,14 @@ fn spawn_call_thread(
                             Some(CallEvent::SelfSpeaking(speaking)) => {
                                 let _ = event_tx.send(UiEvent::SelfSpeaking(speaking));
                             }
+                            Some(CallEvent::SelfLevel(level)) => {
+                                let _ = event_tx.send(UiEvent::SelfLevel(level));
+                            }
+                            Some(CallEvent::Reconnecting { attempt, delay_secs }) => {
+                                let _ = event_tx.send(UiEvent::Status(format!(
+                                    "切断されました。自動で再接続します…（{attempt}回目、{delay_secs}秒後）"
+                                )));
+                            }
                             Some(CallEvent::PeerSpeaking { peer_id, speaking }) => {
                                 let _ = event_tx.send(UiEvent::PeerSpeaking(peer_id, speaking));
                             }
@@ -485,7 +498,10 @@ fn spawn_call_thread(
                                 handle = None;
                                 let _ = event_tx.send(UiEvent::Disconnected(None));
                             }
-                            Some(CallEvent::Joined { .. }) => {}
+                            Some(CallEvent::Joined { peers, .. }) => {
+                                // 自動再接続で再入室したとき参加者一覧を更新する
+                                let _ = event_tx.send(UiEvent::Joined(peers));
+                            }
                             None => {
                                 // イベントが尽きたら UI を入室中のまま固まらせない
                                 if handle.take().is_some() {
@@ -539,6 +555,9 @@ impl KotoriApp {
                 UiEvent::SelfSpeaking(speaking) => {
                     self.self_speaking = speaking && !self.muted;
                 }
+                UiEvent::SelfLevel(level) => {
+                    self.self_level = if self.muted { 0.0 } else { level };
+                }
                 UiEvent::PeerSpeaking(id, speaking) => {
                     if speaking {
                         self.speaking_peers.insert(id);
@@ -564,6 +583,7 @@ impl KotoriApp {
                     self.screen_capture = None;
                     self.peers.clear();
                     self.self_speaking = false;
+                    self.self_level = 0.0;
                     self.speaking_peers.clear();
                     // 退出後に前の相手の画面を残さない
                     self.remote_frame = None;
@@ -754,6 +774,23 @@ impl eframe::App for KotoriApp {
             }
             ui.separator();
 
+            ui.label("招待文を貼る（サーバーとコードを自動で入れる）");
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut self.invite_paste);
+                if ui.button("招待を読み取る").clicked() {
+                    match Invite::parse(&self.invite_paste) {
+                        Some(invite) => {
+                            self.server_url = invite.server_url;
+                            self.room_code = invite.room_code.as_str().to_string();
+                            self.invite_paste.clear();
+                            self.status = "招待を読み取りました。「部屋に入る」を押してね".into();
+                        }
+                        None => {
+                            self.status = "招待文からサーバーとコードを読み取れませんでした".into();
+                        }
+                    }
+                }
+            });
             ui.label("シグナリングサーバー");
             ui.text_edit_singleline(&mut self.server_url);
             ui.label("ルームコード（友達と共有）");
@@ -877,6 +914,17 @@ impl eframe::App for KotoriApp {
                     .clicked()
                 {
                     self.toggle_sharing();
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("🎙 マイク音量");
+                ui.add(
+                    egui::ProgressBar::new(if self.muted { 0.0 } else { self.self_level })
+                        .desired_width(160.0),
+                );
+                if self.muted {
+                    ui.small("ミュート中");
                 }
             });
 

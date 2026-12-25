@@ -17,8 +17,20 @@ CI / `build-ipa.sh` が作る `KotoriCall-unsigned.ipa` は**未署名**です�
 Apple の仕組み上、未署名のアプリは通常の iPad / iPhone にはインストールできません
 （ファイルを渡しても入らない）。実機で使うには次のどちらかが必要です。
 
-1. **AltStore / SideStore** などで自分の Apple ID を使って再署名して入れる
-   （無料 Apple ID の場合は7日ごとに再署名が必要、などの制約あり）
+1. **AltStore** で自分の Apple ID を使って再署名して入れる（無料・おすすめ）
+   手順:
+   1. PC（Windows/Mac）に [AltServer](https://altstore.io/) を入れる
+      （Windowsは iTunes と iCloud も必要。AltStore公式の案内どおりに）
+   2. iPadをUSBでPCにつなぎ、AltServerのメニューから
+      「Install AltStore」→自分のiPadを選び、Apple IDでサインインする
+      （Apple IDのパスワードはAltServerだけに入力する。誰にも送らない）
+   3. iPad側で「設定 → 一般 → VPNとデバイス管理」から自分のApple IDを信頼する
+   4. 未署名IPA（`KotoriCall-unsigned.ipa`）をiPadへ渡し、
+      AltStoreアプリの「My Apps → ＋」から選ぶと署名されて入る
+   5. 無料Apple IDでは署名が**7日で切れる**。切れる前に、同じWi-Fiで
+      AltServerが動いているPCとつないで AltStore から「Refresh All」する
+      （AltServerが常駐していれば自動更新されることもある）
+   6. 無料Apple IDで同時に入れられる自作アプリは3個まで
 2. **Apple Developer Program**（有料）の開発者署名で署名して配布する
    （TestFlight / Ad Hoc など）
 

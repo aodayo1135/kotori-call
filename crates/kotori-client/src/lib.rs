@@ -75,12 +75,19 @@ pub enum CallEvent {
     PeerConnected(PeerId),
     /// 自分のマイク入力から判定した発話状態（ミュート中は常に false）。
     SelfSpeaking(bool),
+    /// 自分のマイク音量 0.0〜1.0（音量メーター用、約10回/秒、ミュート中は0）。
+    SelfLevel(f32),
     /// 相手から届いた音声から判定した発話状態。
     PeerSpeaking {
         peer_id: PeerId,
         speaking: bool,
     },
     Error(String),
+    /// シグナリングが切れた。自動で再接続を試みる（attempt回目、delay秒後）。
+    Reconnecting {
+        attempt: u32,
+        delay_secs: u64,
+    },
     Disconnected,
 }
 
@@ -147,7 +154,15 @@ pub async fn join_room(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (joined_tx, joined_rx) = oneshot::channel();
-    tokio::spawn(run_actor(ws, join_msg, config, cmd_rx, event_tx, joined_tx));
+    tokio::spawn(run_actor(
+        server_url.to_string(),
+        ws,
+        join_msg,
+        config,
+        cmd_rx,
+        event_tx,
+        joined_tx,
+    ));
     let (peer_id, peers) = tokio::time::timeout(Duration::from_secs(15), joined_rx)
         .await
         .map_err(|_| "入室がタイムアウトしました".to_string())?
@@ -172,7 +187,29 @@ struct PeerConn {
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// 再接続の待ち時間（秒）。1→2→4→8→15で頭打ち。
+fn reconnect_delay_secs(attempt: u32) -> u64 {
+    (1u64 << attempt.saturating_sub(1).min(4)).min(15)
+}
+
+/// PCM の音量 0.0〜1.0（RMS、会話で見やすいよう平方根カーブ）。
+fn pcm_level(pcm: &[i16]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let mean_sq = pcm
+        .iter()
+        .map(|&s| {
+            let v = s as f32 / i16::MAX as f32;
+            v * v
+        })
+        .sum::<f32>()
+        / pcm.len() as f32;
+    mean_sq.sqrt().sqrt().clamp(0.0, 1.0)
+}
+
 async fn run_actor(
+    server_url: String,
     ws: WsStream,
     join_msg: ClientMessage,
     config: CallConfig,
@@ -180,17 +217,7 @@ async fn run_actor(
     events: mpsc::UnboundedSender<CallEvent>,
     joined_tx: oneshot::Sender<Result<(PeerId, Vec<PeerInfo>), String>>,
 ) {
-    let (mut ws_tx, mut ws_rx) = ws.split();
     let send = |msg: &ClientMessage| serde_json::to_string(msg).unwrap_or_default();
-    if ws_tx
-        .send(Message::Text(send(&join_msg).into()))
-        .await
-        .is_err()
-    {
-        let _ = joined_tx.send(Err("入室メッセージを送れませんでした".into()));
-        return;
-    }
-
     let api = match build_api() {
         Ok(api) => Arc::new(api),
         Err(e) => {
@@ -199,11 +226,7 @@ async fn run_actor(
         }
     };
 
-    let mut session = CallSession::new();
-    let mut peers: HashMap<PeerId, PeerConn> = HashMap::new();
     let mut joined_tx = Some(joined_tx);
-    let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<(PeerId, SignalPayload)>();
-
     let mut muted = false;
     let mut sharing = false;
     let mut pacer = FramePacer::new(config.tier.initial_profile());
@@ -211,144 +234,269 @@ async fn run_actor(
     let mut self_speaking = SpeakingDetector::new();
     let mut pcm_buffer: Vec<i16> = Vec::new();
     let mut h264_enc: Option<H264Encoder> = None;
+    let mut last_level_at = Instant::now() - Duration::from_secs(1);
+    let mut attempt: u32 = 0;
+    let mut next_ws = Some(ws);
 
-    loop {
-        tokio::select! {
-            incoming = ws_rx.next() => {
-                let Some(Ok(Message::Text(text))) = incoming else {
-                    let _ = events.send(CallEvent::Disconnected);
-                    break;
-                };
-                let Ok(msg) = serde_json::from_str::<ServerMessage>(&text) else { continue };
-                if let ServerMessage::Joined { peer_id, peers: existing, .. } = &msg {
-                    if let Some(tx) = joined_tx.take() {
-                        let _ = tx.send(Ok((peer_id.clone(), existing.clone())));
-                    }
-                    let _ = events.send(CallEvent::Joined {
-                        peer_id: peer_id.clone(),
-                        peers: existing.clone(),
+    // 切断したら同じ部屋へ自動で再入室する（Wi-Fi の瞬断対策）。
+    'reconnect: loop {
+        let ws = match next_ws.take() {
+            Some(ws) => ws,
+            None => match tokio_tungstenite::connect_async(&server_url).await {
+                Ok((ws, _)) => ws,
+                Err(_) => {
+                    // 接続自体が失敗。待って再試行（Leave は待機中に受ける）。
+                    attempt += 1;
+                    let delay = reconnect_delay_secs(attempt);
+                    let _ = events.send(CallEvent::Reconnecting {
+                        attempt,
+                        delay_secs: delay,
                     });
-                }
-                if let ServerMessage::Error { message, .. } = &msg {
-                    if let Some(tx) = joined_tx.take() {
-                        let _ = tx.send(Err(message.clone()));
+                    if wait_or_leave(&mut cmd_rx, &mut muted, &mut sharing, &mut pacer, delay).await
+                    {
+                        break 'reconnect;
                     }
+                    continue 'reconnect;
                 }
-                if std::env::var("KOTORI_DEBUG").is_ok() {
-                    eprintln!("[client] server msg: {msg:?}");
-                }
-                for action in session.handle(msg) {
-                    handle_action(
-                        action, &api, &config, &mut peers, &ice_tx, &events, &mut ws_tx,
-                    ).await;
-                }
+            },
+        };
+        let (mut ws_tx, mut ws_rx) = ws.split();
+        if ws_tx
+            .send(Message::Text(send(&join_msg).into()))
+            .await
+            .is_err()
+        {
+            if let Some(tx) = joined_tx.take() {
+                let _ = tx.send(Err("入室メッセージを送れませんでした".into()));
+                return;
             }
-            Some((to, payload)) = ice_rx.recv() => {
-                let msg = ClientMessage::Signal { to, payload };
-                let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+            attempt += 1;
+            let delay = reconnect_delay_secs(attempt);
+            let _ = events.send(CallEvent::Reconnecting {
+                attempt,
+                delay_secs: delay,
+            });
+            if wait_or_leave(&mut cmd_rx, &mut muted, &mut sharing, &mut pacer, delay).await {
+                break 'reconnect;
             }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(Command::SetMuted(m)) => {
-                        muted = m;
-                        if m {
-                            pcm_buffer.clear();
-                            if let Some(speaking) = self_speaking.reset() {
-                                let _ = events.send(CallEvent::SelfSpeaking(speaking));
-                            }
+            continue 'reconnect;
+        }
+
+        let mut session = CallSession::new();
+        let mut peers: HashMap<PeerId, PeerConn> = HashMap::new();
+        let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<(PeerId, SignalPayload)>();
+        let mut join_rejected = false;
+        let mut leave_requested = false;
+
+        loop {
+            tokio::select! {
+                incoming = ws_rx.next() => {
+                    let Some(Ok(Message::Text(text))) = incoming else { break };
+                    let Ok(msg) = serde_json::from_str::<ServerMessage>(&text) else { continue };
+                    if let ServerMessage::Joined { peer_id, peers: existing, .. } = &msg {
+                        attempt = 0;
+                        if let Some(tx) = joined_tx.take() {
+                            let _ = tx.send(Ok((peer_id.clone(), existing.clone())));
                         }
-                        if let Some(msg) = session.set_muted(m) {
-                            let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
-                        }
-                    }
-                    Some(Command::SetSharing(s, profile)) => {
-                        sharing = s;
-                        pacer.set_profile(profile);
-                        if s && h264_enc.as_ref().map(|e| e.profile()) != Some(pacer.profile()) {
-                            h264_enc = H264Encoder::new(pacer.profile()).ok();
-                        }
-                        if let Some(msg) = session.set_sharing(s) {
-                            let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
-                        }
-                    }
-                    Some(Command::AudioPcm(pcm)) => {
+                        let _ = events.send(CallEvent::Joined {
+                            peer_id: peer_id.clone(),
+                            peers: existing.clone(),
+                        });
+                        // 再入室時はミュート/共有状態を相手へ伝え直す。
                         if muted {
-                            if let Some(speaking) = self_speaking.reset() {
-                                let _ = events.send(CallEvent::SelfSpeaking(speaking));
+                            if let Some(m) = session.set_muted(true) {
+                                let _ = ws_tx.send(Message::Text(send(&m).into())).await;
                             }
-                            continue;
                         }
-                        if let Some(speaking) = self_speaking.observe(&pcm) {
-                            let _ = events.send(CallEvent::SelfSpeaking(speaking));
-                        }
-                        if peers.is_empty() { continue; }
-                        pcm_buffer.extend_from_slice(&pcm);
-                        while pcm_buffer.len() >= media::OPUS_FRAME_SAMPLES {
-                            let frame: Vec<i16> = pcm_buffer.drain(..media::OPUS_FRAME_SAMPLES).collect();
-                            let Some(enc) = opus_enc.as_mut() else { break };
-                            let Ok(packet) = enc.encode(&frame) else { continue };
-                            let sample = webrtc::media::Sample {
-                                data: bytes::Bytes::from(packet),
-                                duration: Duration::from_millis(20),
-                                ..Default::default()
-                            };
-                            for peer in peers.values_mut() {
-                                if let Err(e) = peer.audio_track.write_sample(&sample).await {
-                                    if !peer.write_error_reported {
-                                        peer.write_error_reported = true;
-                                        let _ = events.send(CallEvent::Error(format!(
-                                            "音声送信エラー: {e}"
-                                        )));
-                                    }
-                                }
+                        if sharing {
+                            if let Some(m) = session.set_sharing(true) {
+                                let _ = ws_tx.send(Message::Text(send(&m).into())).await;
                             }
                         }
                     }
-                    Some(Command::ScreenBgra { data, width, height }) => {
-                        if !sharing || peers.is_empty() { continue; }
-                        if !pacer.should_send(Instant::now()) { continue; }
-                        if h264_enc.as_ref().map(|e| e.profile()) != Some(pacer.profile()) {
-                            h264_enc = H264Encoder::new(pacer.profile()).ok();
+                    if let ServerMessage::Error { message, .. } = &msg {
+                        if let Some(tx) = joined_tx.take() {
+                            let _ = tx.send(Err(message.clone()));
+                            join_rejected = true;
                         }
-                        let Some(enc) = h264_enc.as_mut() else { continue };
-                        match enc.encode_bgra(&data, width, height) {
-                            Ok(annexb) if !annexb.is_empty() => {
+                    }
+                    if std::env::var("KOTORI_DEBUG").is_ok() {
+                        eprintln!("[client] server msg: {msg:?}");
+                    }
+                    for action in session.handle(msg) {
+                        handle_action(
+                            action, &api, &config, &mut peers, &ice_tx, &events, &mut ws_tx,
+                        ).await;
+                    }
+                    if join_rejected { break; }
+                }
+                Some((to, payload)) = ice_rx.recv() => {
+                    let msg = ClientMessage::Signal { to, payload };
+                    let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(Command::SetMuted(m)) => {
+                            muted = m;
+                            if m {
+                                pcm_buffer.clear();
+                                if let Some(speaking) = self_speaking.reset() {
+                                    let _ = events.send(CallEvent::SelfSpeaking(speaking));
+                                }
+                                let _ = events.send(CallEvent::SelfLevel(0.0));
+                            }
+                            if let Some(msg) = session.set_muted(m) {
+                                let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                            }
+                        }
+                        Some(Command::SetSharing(s, profile)) => {
+                            sharing = s;
+                            pacer.set_profile(profile);
+                            if s && h264_enc.as_ref().map(|e| e.profile()) != Some(pacer.profile()) {
+                                h264_enc = H264Encoder::new(pacer.profile()).ok();
+                            }
+                            if let Some(msg) = session.set_sharing(s) {
+                                let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                            }
+                        }
+                        Some(Command::AudioPcm(pcm)) => {
+                            if muted {
+                                if let Some(speaking) = self_speaking.reset() {
+                                    let _ = events.send(CallEvent::SelfSpeaking(speaking));
+                                }
+                                continue;
+                            }
+                            if last_level_at.elapsed() >= Duration::from_millis(100) {
+                                last_level_at = Instant::now();
+                                let _ = events.send(CallEvent::SelfLevel(pcm_level(&pcm)));
+                            }
+                            if let Some(speaking) = self_speaking.observe(&pcm) {
+                                let _ = events.send(CallEvent::SelfSpeaking(speaking));
+                            }
+                            if peers.is_empty() { continue; }
+                            pcm_buffer.extend_from_slice(&pcm);
+                            while pcm_buffer.len() >= media::OPUS_FRAME_SAMPLES {
+                                let frame: Vec<i16> = pcm_buffer.drain(..media::OPUS_FRAME_SAMPLES).collect();
+                                let Some(enc) = opus_enc.as_mut() else { break };
+                                let Ok(packet) = enc.encode(&frame) else { continue };
                                 let sample = webrtc::media::Sample {
-                                    data: bytes::Bytes::from(annexb),
-                                    duration: Duration::from_secs_f64(
-                                        1.0 / pacer.profile().max_fps as f64,
-                                    ),
+                                    data: bytes::Bytes::from(packet),
+                                    duration: Duration::from_millis(20),
                                     ..Default::default()
                                 };
                                 for peer in peers.values_mut() {
-                                    if let Err(e) = peer.video_track.write_sample(&sample).await {
+                                    if let Err(e) = peer.audio_track.write_sample(&sample).await {
                                         if !peer.write_error_reported {
                                             peer.write_error_reported = true;
                                             let _ = events.send(CallEvent::Error(format!(
-                                                "画面送信エラー: {e}"
+                                                "音声送信エラー: {e}"
                                             )));
                                         }
                                     }
                                 }
                             }
-                            Ok(_) => {}
-                            Err(e) => { let _ = events.send(CallEvent::Error(e)); }
                         }
-                    }
-                    Some(Command::Leave) | None => {
-                        let msg = session.leave();
-                        let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
-                        break;
+                        Some(Command::ScreenBgra { data, width, height }) => {
+                            if !sharing || peers.is_empty() { continue; }
+                            if !pacer.should_send(Instant::now()) { continue; }
+                            if h264_enc.as_ref().map(|e| e.profile()) != Some(pacer.profile()) {
+                                h264_enc = H264Encoder::new(pacer.profile()).ok();
+                            }
+                            let Some(enc) = h264_enc.as_mut() else { continue };
+                            match enc.encode_bgra(&data, width, height) {
+                                Ok(annexb) if !annexb.is_empty() => {
+                                    let sample = webrtc::media::Sample {
+                                        data: bytes::Bytes::from(annexb),
+                                        duration: Duration::from_secs_f64(
+                                            1.0 / pacer.profile().max_fps as f64,
+                                        ),
+                                        ..Default::default()
+                                    };
+                                    for peer in peers.values_mut() {
+                                        if let Err(e) = peer.video_track.write_sample(&sample).await {
+                                            if !peer.write_error_reported {
+                                                peer.write_error_reported = true;
+                                                let _ = events.send(CallEvent::Error(format!(
+                                                    "画面送信エラー: {e}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => { let _ = events.send(CallEvent::Error(e)); }
+                            }
+                        }
+                        Some(Command::Leave) | None => {
+                            leave_requested = true;
+                            let msg = session.leave();
+                            let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                            break;
+                        }
                     }
                 }
             }
         }
+
+        for (_, peer) in peers.drain() {
+            let _ = peer.pc.close().await;
+        }
+        let _ = ws_tx.close().await;
+
+        if leave_requested || join_rejected {
+            break 'reconnect;
+        }
+        if joined_tx.is_some() {
+            // 一度も入室できていない切断は、入室失敗として返す。
+            if let Some(tx) = joined_tx.take() {
+                let _ = tx.send(Err("接続が切れました".into()));
+            }
+            return;
+        }
+        // 入室後の切断: 自動再接続へ。
+        pcm_buffer.clear();
+        if let Some(speaking) = self_speaking.reset() {
+            let _ = events.send(CallEvent::SelfSpeaking(speaking));
+        }
+        let _ = events.send(CallEvent::SelfLevel(0.0));
+        attempt += 1;
+        let delay = reconnect_delay_secs(attempt);
+        let _ = events.send(CallEvent::Reconnecting {
+            attempt,
+            delay_secs: delay,
+        });
+        if wait_or_leave(&mut cmd_rx, &mut muted, &mut sharing, &mut pacer, delay).await {
+            break 'reconnect;
+        }
     }
 
-    for (_, peer) in peers.drain() {
-        let _ = peer.pc.close().await;
+    let _ = events.send(CallEvent::Disconnected);
+}
+
+/// 再接続の待ち時間。Leave が来たら true。ミュート/共有の変更は覚えておく。
+async fn wait_or_leave(
+    cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
+    muted: &mut bool,
+    sharing: &mut bool,
+    pacer: &mut FramePacer,
+    delay_secs: u64,
+) -> bool {
+    let deadline = tokio::time::sleep(Duration::from_secs(delay_secs));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return false,
+            cmd = cmd_rx.recv() => match cmd {
+                Some(Command::Leave) | None => return true,
+                Some(Command::SetMuted(m)) => *muted = m,
+                Some(Command::SetSharing(s, profile)) => {
+                    *sharing = s;
+                    pacer.set_profile(profile);
+                }
+                _ => {}
+            }
+        }
     }
-    let _ = ws_tx.close().await;
 }
 
 fn build_api() -> Result<webrtc::api::API, String> {
@@ -707,5 +855,30 @@ async fn send_signal(
     };
     if let Ok(text) = serde_json::to_string(&msg) {
         let _ = ws_tx.send(Message::Text(text.into())).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_delay_backs_off_and_caps() {
+        assert_eq!(reconnect_delay_secs(1), 1);
+        assert_eq!(reconnect_delay_secs(2), 2);
+        assert_eq!(reconnect_delay_secs(3), 4);
+        assert_eq!(reconnect_delay_secs(4), 8);
+        assert_eq!(reconnect_delay_secs(5), 15);
+        assert_eq!(reconnect_delay_secs(100), 15);
+    }
+
+    #[test]
+    fn pcm_level_range() {
+        assert_eq!(pcm_level(&[]), 0.0);
+        assert_eq!(pcm_level(&[0; 960]), 0.0);
+        let loud = pcm_level(&[i16::MAX; 960]);
+        assert!(loud > 0.99);
+        let quiet = pcm_level(&[100; 960]);
+        assert!(quiet > 0.0 && quiet < loud);
     }
 }

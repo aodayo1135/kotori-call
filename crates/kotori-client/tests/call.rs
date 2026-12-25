@@ -148,3 +148,71 @@ async fn voice_and_screen_flow_between_peers() {
     b.leave();
     a.leave();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_reconnects_after_connection_drops() {
+    // TCPプロキシ越しに接続し、プロキシを落として回線断を再現する。
+    // （サーバータスクをabortしても既存WS接続は残るため）
+    let url = start_server().await;
+    let server_addr: std::net::SocketAddr = url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/ws")
+        .parse()
+        .unwrap();
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let conn_handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
+        Default::default();
+    let handles = conn_handles.clone();
+    let accept_task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = proxy_listener.accept().await {
+            let task = tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(server_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+            handles.lock().unwrap().push(task.abort_handle());
+        }
+    });
+
+    let proxy_url = format!("ws://{proxy_addr}/ws");
+    let mut a = join_room(&proxy_url, "RECON1", "あお", local_config())
+        .await
+        .unwrap();
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(100), a.events.recv()).await
+    {
+    }
+
+    // 回線断: プロキシの受付も既存接続も全部落とす
+    accept_task.abort();
+    for handle in conn_handles.lock().unwrap().drain(..) {
+        handle.abort();
+    }
+    // 再接続先として同じポートでプロキシを立て直す
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let proxy_listener = tokio::net::TcpListener::bind(proxy_addr).await.unwrap();
+    let accept_task2 = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = proxy_listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(server_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    let mut saw_reconnecting = false;
+    let mut rejoined = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline && !rejoined {
+        match tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await {
+            Ok(Some(CallEvent::Reconnecting { .. })) => saw_reconnecting = true,
+            Ok(Some(CallEvent::Joined { .. })) => rejoined = true,
+            _ => {}
+        }
+    }
+    assert!(saw_reconnecting, "Reconnecting が届かなかった");
+    assert!(rejoined, "回線断の後に再入室できなかった");
+    a.leave();
+    accept_task2.abort();
+}
