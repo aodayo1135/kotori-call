@@ -365,11 +365,11 @@ pub extern "C" fn kotori_version() -> *mut c_char {
     into_c_string(concat!("kotori-core ", env!("CARGO_PKG_VERSION")))
 }
 
-/// 「部屋を作る」用のランダムなルームコード（6文字）。
+/// 「部屋を作る」用の秘密ルームコード（20文字、ログイン不要モード用）。
 /// kotori_free_string で解放すること。
 #[no_mangle]
 pub extern "C" fn kotori_generate_room_code() -> *mut c_char {
-    into_c_string(RoomCode::generate().as_str())
+    into_c_string(RoomCode::generate_secret().as_str())
 }
 
 /// 部屋へ入る。接続完了（または失敗）までブロックする（最大15秒）ので、

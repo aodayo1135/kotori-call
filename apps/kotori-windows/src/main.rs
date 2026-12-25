@@ -16,7 +16,7 @@ use kotori_core::{
     is_tailscale_ipv4, pick_invite_ipv4, AdaptiveController, DeviceTier, InviteKind,
     ScreenShareProfile,
 };
-use kotori_protocol::{Invite, PeerInfo, RoomCode};
+use kotori_protocol::{Invite, PeerInfo, RoomCode, PUBLIC_SIGNALING_URL};
 
 /// 内蔵シグナリングサーバーのポート（「部屋を作る」用）。
 const HOST_PORT: u16 = 8080;
@@ -217,7 +217,7 @@ impl Default for KotoriApp {
         let playback = audio::new_playback_buffer();
         spawn_call_thread(cmd_rx, event_tx, playback.clone());
         Self {
-            server_url: "ws://localhost:8080/ws".into(),
+            server_url: PUBLIC_SIGNALING_URL.into(),
             room_code: String::new(),
             display_name: String::new(),
             joined: false,
@@ -739,7 +739,7 @@ impl eframe::App for KotoriApp {
                 None => {
                     ui.label(
                         egui::RichText::new(
-                            "インターネット越しの友達と話すにはTailscaleがおすすめ（ポート開放不要）",
+                            "ログイン不要モードが既定だよ。Tailscaleは任意（同じtailnet同士の予備方式）",
                         )
                         .strong(),
                     );
@@ -806,12 +806,17 @@ impl eframe::App for KotoriApp {
                     )
                     .clicked()
                 {
-                    // コードを自動生成して、内蔵サーバーでそのまま入室する
-                    self.room_code = RoomCode::generate().as_str().to_string();
+                    // ログイン不要モード: 秘密コードを生成し公開ブローカー経由で入室。
+                    // 友達は招待文を貼るだけ（アカウントもポート開放も不要）。
+                    self.room_code = RoomCode::generate_secret().as_str().to_string();
+                    self.server_url = PUBLIC_SIGNALING_URL.into();
                     self.hosting = true;
+                    self.invite_url = Some(PUBLIC_SIGNALING_URL.into());
+                    self.invite_kind = Some(InviteKind::Public);
                     self.connecting = true;
-                    self.status = "部屋を作っています…".into();
-                    let _ = self.cmd_tx.send(UiCommand::CreateRoom {
+                    self.status = "ログイン不要モードで部屋を作っています…".into();
+                    let _ = self.cmd_tx.send(UiCommand::Join {
+                        server_url: self.server_url.clone(),
                         room_code: self.room_code.clone(),
                         display_name: self.display_name.clone(),
                     });
@@ -832,6 +837,23 @@ impl eframe::App for KotoriApp {
                     });
                 }
                 if ui
+                    .add_enabled(
+                        !self.joined && !self.connecting,
+                        egui::Button::new("🏠 LAN/Tailscaleで作る"),
+                    )
+                    .on_hover_text("内蔵サーバーで部屋を作る予備方式（同じWi-Fiか同じtailnet向け）")
+                    .clicked()
+                {
+                    self.room_code = RoomCode::generate().as_str().to_string();
+                    self.hosting = true;
+                    self.connecting = true;
+                    self.status = "部屋を作っています…".into();
+                    let _ = self.cmd_tx.send(UiCommand::CreateRoom {
+                        room_code: self.room_code.clone(),
+                        display_name: self.display_name.clone(),
+                    });
+                }
+                if ui
                     .add_enabled(self.joined, egui::Button::new("退出"))
                     .clicked()
                 {
@@ -843,7 +865,8 @@ impl eframe::App for KotoriApp {
                 ui.separator();
                 ui.label("ルームコード（友達に伝えてね）");
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&self.room_code).size(32.0).strong());
+                    let code_size = if self.room_code.len() > 8 { 18.0 } else { 32.0 };
+                    ui.label(egui::RichText::new(&self.room_code).size(code_size).strong());
                     if ui.button("コードをコピー").clicked() {
                         ctx.copy_text(self.room_code.clone());
                         self.status = "ルームコードをコピーしました".into();
@@ -852,6 +875,9 @@ impl eframe::App for KotoriApp {
                 if self.hosting {
                     if let Some(url) = &self.invite_url {
                         let kind_label = match self.invite_kind {
+                            Some(InviteKind::Public) => {
+                                "（ログイン不要・ポート開放不要）"
+                            }
                             Some(InviteKind::Tailscale) => {
                                 "（Tailscale経由・ポート開放不要）"
                             }
@@ -867,6 +893,11 @@ impl eframe::App for KotoriApp {
                         }
                     }
                     match (self.invite_kind, self.tailscale_ip) {
+                        (Some(InviteKind::Public), _) => {
+                            ui.small(
+                                "友達は招待文を貼って「部屋に入る」だけ。ログインもポート開放も不要です。接続情報だけ公開ブローカーを経由し、音声・画面は直接届きます。招待文は友達以外に渡さないでね。回線（NAT）によっては音声がつながらない場合もあります（TURN未対応）。",
+                            );
+                        }
                         (Some(InviteKind::Tailscale), _) => {
                             ui.small(
                                 "Tailscale経由なのでポート開放は不要です。同じtailnetの友達は、招待文の接続先とコードでそのまま入れます。",

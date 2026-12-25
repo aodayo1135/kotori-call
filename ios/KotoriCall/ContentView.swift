@@ -63,12 +63,12 @@ struct ContentView: View {
                     model.pasteInvite()
                 }
                 fieldLabel("サーバーURL")
-                TextField("ws://100.x.x.x:8080/ws", text: $model.serverURL)
+                TextField("mqtts://broker.emqx.io:8084/mqtt", text: $model.serverURL)
                     .textFieldStyle(KotoriFieldStyle())
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Text("ホスト（部屋を作る友達）の招待文にある接続先だよ。iPad版はサーバーを内蔵していないので、ホスト側の起動が必要。")
+                Text("既定はログイン不要モードだよ。友達は招待文を貼って入るだけ（アカウントもポート開放も不要）。")
                     .font(.footnote)
                     .foregroundColor(KotoriTheme.muted)
                 fieldLabel("ルームコード")
@@ -209,7 +209,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("インターネット越しの友達と話すなら")
                     .font(.headline)
-                Text("Tailscale（無料）を全員が入れて同じtailnetに入ると、ポート開放なしでつながれるよ。ホストの招待文の接続先（ws://100.x.x.x:8080/ws）をそのまま入れてね。")
+                Text("ログイン不要モードが既定だよ。Tailscaleは任意の予備方式（全員が同じtailnetに入る場合）。")
                     .font(.footnote)
                     .foregroundColor(KotoriTheme.muted)
                 Button {

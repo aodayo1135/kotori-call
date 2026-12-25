@@ -36,6 +36,17 @@ pub enum SessionAction {
     ShowError { message: String },
 }
 
+/// offer を出す側の決め方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfferRule {
+    /// 後から入った側が offer（シグナリングサーバーが入室順を保証する方式）。
+    #[default]
+    LaterJoiner,
+    /// ピアIDの小さい側が offer（公開ブローカー方式。入室順が保証されず
+    /// 同時入室があり得るため、ID順で決定的に片側だけが offer する）。
+    SmallerPeerId,
+}
+
 /// 1つの部屋に対するクライアント側の状態。
 #[derive(Debug, Default)]
 pub struct CallSession {
@@ -44,6 +55,7 @@ pub struct CallSession {
     peers: BTreeMap<PeerId, PeerInfo>,
     muted: bool,
     sharing: bool,
+    offer_rule: OfferRule,
 }
 
 impl CallSession {
@@ -60,6 +72,21 @@ impl CallSession {
             room: RoomCode::parse(room_code)?,
             display_name: validate_display_name(display_name)?,
         })
+    }
+
+    pub fn set_offer_rule(&mut self, rule: OfferRule) {
+        self.offer_rule = rule;
+    }
+
+    fn should_offer_to(&self, peer_id: &str) -> bool {
+        match self.offer_rule {
+            OfferRule::LaterJoiner => true,
+            OfferRule::SmallerPeerId => self
+                .self_id
+                .as_deref()
+                .map(|me| me < peer_id)
+                .unwrap_or(false),
+        }
     }
 
     pub fn is_joined(&self) -> bool {
@@ -130,15 +157,18 @@ impl CallSession {
                 self.self_id = Some(peer_id);
                 self.room = Some(room);
                 self.peers.clear();
-                // 後から入った自分が、先行ピア全員へ offer を出す。
-                peers
-                    .into_iter()
-                    .map(|peer| {
-                        let to = peer.peer_id.clone();
-                        self.peers.insert(peer.peer_id.clone(), peer);
-                        SessionAction::CreateOffer { to }
-                    })
-                    .collect()
+                // 既定は後から入った自分が先行ピア全員へ offer。
+                // SmallerPeerId では ID の小さい側だけが offer する。
+                let mut actions = Vec::new();
+                for peer in peers {
+                    let to = peer.peer_id.clone();
+                    let offer = self.should_offer_to(&to);
+                    self.peers.insert(peer.peer_id.clone(), peer);
+                    if offer {
+                        actions.push(SessionAction::CreateOffer { to });
+                    }
+                }
+                actions
             }
             ServerMessage::PeerJoined { peer } => {
                 if Some(&peer.peer_id) == self.self_id.as_ref()
@@ -147,8 +177,20 @@ impl CallSession {
                     return Vec::new();
                 }
                 self.peers.insert(peer.peer_id.clone(), peer.clone());
-                // offer は相手（後から入った側）から来る。こちらは待つ。
-                vec![SessionAction::PeerJoined { peer }]
+                // 既定は offer が相手（後から入った側）から来るので待つ。
+                // SmallerPeerId では自分の ID が小さい時だけ自分が offer する。
+                if self.offer_rule == OfferRule::SmallerPeerId
+                    && self.should_offer_to(&peer.peer_id)
+                {
+                    vec![
+                        SessionAction::PeerJoined { peer: peer.clone() },
+                        SessionAction::CreateOffer {
+                            to: peer.peer_id.clone(),
+                        },
+                    ]
+                } else {
+                    vec![SessionAction::PeerJoined { peer }]
+                }
             }
             ServerMessage::PeerLeft { peer_id } => {
                 if self.peers.remove(&peer_id).is_some() {
@@ -322,6 +364,35 @@ mod tests {
             session.set_sharing(true),
             Some(ClientMessage::SetSharing { sharing: true })
         );
+    }
+
+    #[test]
+    fn smaller_peer_id_rule_offers_exactly_once() {
+        // 同時入室: 両者が相手を PeerJoined で見ても offer は片側だけ。
+        let mut a = CallSession::new();
+        a.set_offer_rule(OfferRule::SmallerPeerId);
+        a.handle(ServerMessage::Joined {
+            peer_id: "peer-a".into(),
+            room: RoomCode::parse("KOTORI").unwrap(),
+            peers: vec![],
+        });
+        let actions = a.handle(ServerMessage::PeerJoined {
+            peer: peer("peer-b", "友達"),
+        });
+        assert!(actions
+            .iter()
+            .any(|x| matches!(x, SessionAction::CreateOffer { .. })));
+
+        let mut b = CallSession::new();
+        b.set_offer_rule(OfferRule::SmallerPeerId);
+        // b が先行ピア a を見て入室しても offer しない（a が出す）。
+        let actions = b.handle(ServerMessage::Joined {
+            peer_id: "peer-b".into(),
+            room: RoomCode::parse("KOTORI").unwrap(),
+            peers: vec![peer("peer-a", "あお")],
+        });
+        assert!(actions.is_empty());
+        assert_eq!(b.peer_count(), 1);
     }
 
     #[test]

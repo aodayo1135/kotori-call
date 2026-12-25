@@ -60,6 +60,7 @@ class MainActivity : Activity() {
     private lateinit var tailscaleButton: Button
 
     private var nativeOk = false
+    private var nativeError: String? = null
     @Volatile private var joined = false
     @Volatile private var joining = false
     /** 退出処理中。完了前に再入室すると古い退出が新しい通話を殺すため止める。 */
@@ -89,7 +90,8 @@ class MainActivity : Activity() {
             NativeBridge.version()
             true
         } catch (e: Throwable) {
-            // .so 未同梱など。ボタンは押せても接続できないことを正直に表示する
+            // .so 未同梱/読込失敗。原因が見えるようエラーも表示する
+            nativeError = e.message ?: e.javaClass.simpleName
             false
         }
 
@@ -118,7 +120,9 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(166, 124, 82))
         })
         serverInput = EditText(this).apply {
-            hint = "サーバーURL（ws://host:8080/ws）"
+            // 既定はログイン不要モード（公開ブローカー）。友達は招待文を貼るだけ。
+            setText(PUBLIC_SIGNALING_URL)
+            hint = "サーバーURL（既定はログイン不要モード）"
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             setSingleLine(true)
         }
@@ -180,7 +184,11 @@ class MainActivity : Activity() {
         root.addView(shareButton)
 
         status = TextView(this).apply {
-            text = if (nativeOk) "未接続" else "未接続（ネイティブライブラリ未同梱）"
+            text = if (nativeOk) {
+                "未接続（ログイン不要モードが既定だよ）"
+            } else {
+                "未接続（ネイティブライブラリ読込失敗: ${nativeError ?: "不明"}）"
+            }
         }
         root.addView(status)
 
@@ -301,12 +309,9 @@ class MainActivity : Activity() {
 
     // ---- 入室 / 退出 ----
 
-    /** 部屋を作る: コードを自動生成して、設定済みサーバーへそのまま入室する。 */
+    /** 部屋を作る: 秘密コードを生成し、ログイン不要モードでそのまま入室する。 */
     private fun onCreateClicked() {
-        if (serverInput.text.toString().trim().isEmpty()) {
-            toast("先にサーバーURLを入力してください（友達のPCで部屋を作ってもらう手もあります）")
-            return
-        }
+        serverInput.setText(PUBLIC_SIGNALING_URL)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -322,7 +327,7 @@ class MainActivity : Activity() {
         roomInput.setText(code)
         roomCodeLabel.text = code
         copyInvite()
-        toast("部屋コード $code をコピーしました。友達に伝えてね")
+        toast("招待文をコピーしました。友達に送ってね（ログイン不要）")
         joinRoom()
     }
 
@@ -335,14 +340,15 @@ class MainActivity : Activity() {
     private fun onPasteInviteClicked() {
         val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
         val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
-        val server = Regex("wss?://[^\\s、。]+").find(text)?.value
+        val server = Regex("(?:wss?|mqtts?)://[^\\s、。]+").find(text)?.value
         val rest = if (server != null) text.replace(server, " ") else text
-        val code = Regex("[A-Za-z0-9]{4,8}").findAll(rest)
+        val code = Regex("[A-Za-z0-9]{4,32}").findAll(rest)
             .map { it.value }
-            .firstOrNull { w ->
+            .filter { w ->
                 w.any { it.isDigit() } && w.any { it.isUpperCase() } &&
                     !w.equals("Kotori", ignoreCase = true)
             }
+            .maxByOrNull { it.length }
         if (server != null && code != null) {
             serverInput.setText(server)
             roomInput.setText(code.uppercase())
@@ -640,7 +646,7 @@ class MainActivity : Activity() {
             "✅ Tailscale接続済み: $ip（ポート開放不要）。" +
                 "部屋を作る友達の接続先（ws://100.x.x.x:8080/ws）とコードを入れて「部屋に入る」だけだよ"
         } else {
-            "インターネット越しの友達とは、ポート開放なしのTailscaleがおすすめ。" +
+            "ログイン不要モードが既定だよ（招待文を貼るだけ）。Tailscaleは任意の予備方式。" +
                 "下のボタンから入れて、友達と同じネットワーク（tailnet）に入ってね。" +
                 "MediaPad M5（Android 9）で動くかはストア表示で確認してね"
         }
@@ -669,6 +675,9 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        /** ログイン不要モードの公開ブローカー（kotori-protocol と同じ値）。 */
+        const val PUBLIC_SIGNALING_URL = "mqtts://broker.emqx.io:8084/mqtt"
+
         /** 100.64.0.0/10（Tailscaleのアドレス範囲）かどうか。 */
         fun isTailscaleIp(bytes: ByteArray): Boolean {
             if (bytes.size != 4) return false

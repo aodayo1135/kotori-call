@@ -8,6 +8,7 @@ description = "Kotori Call signaling protocol types (room join, SDP/ICE relay, p
 
 [dependencies]
 serde.workspace = true
+getrandom = "0.3"
 
 [dev-dependencies]
 serde_json.workspace = true

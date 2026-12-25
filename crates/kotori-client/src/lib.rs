@@ -8,18 +8,17 @@
 //! [`CallEvent`] で相手の音声・画面・参加者変化を受け取るだけ。
 
 pub mod media;
+pub mod mqtt_signaling;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
-use kotori_core::session::{CallSession, SessionAction};
+use kotori_core::session::{CallSession, OfferRule, SessionAction};
 use kotori_core::{DeviceTier, ScreenShareProfile, SpeakingDetector};
 use kotori_protocol::{ClientMessage, PeerId, PeerInfo, ServerMessage, SignalPayload};
 use media::{FramePacer, H264Depacketizer, H264Encoder, OpusDecoder, OpusEncoder};
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::APIBuilder;
@@ -139,8 +138,9 @@ impl CallHandle {
     }
 }
 
-/// シグナリングサーバーへ接続して部屋に入る。
-/// `server_url` は `ws://host:8080/ws` 形式。
+/// 部屋に入る。`server_url` は次のどちらか:
+/// - `mqtts://broker.emqx.io:8084/mqtt` … ログイン不要モード（公開ブローカー）
+/// - `ws://host:8080/ws` … 自前/LAN/Tailscale のシグナリングサーバー
 pub async fn join_room(
     server_url: &str,
     room_code: &str,
@@ -148,22 +148,18 @@ pub async fn join_room(
     config: CallConfig,
 ) -> Result<CallHandle, String> {
     let join_msg = CallSession::join_message(room_code, display_name).map_err(|e| e.to_string())?;
-    let (ws, _) = tokio_tungstenite::connect_async(server_url)
-        .await
-        .map_err(|e| format!("シグナリングサーバーへ接続できません: {e}"))?;
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (joined_tx, joined_rx) = oneshot::channel();
     tokio::spawn(run_actor(
         server_url.to_string(),
-        ws,
         join_msg,
         config,
         cmd_rx,
         event_tx,
         joined_tx,
     ));
-    let (peer_id, peers) = tokio::time::timeout(Duration::from_secs(15), joined_rx)
+    let (peer_id, peers) = tokio::time::timeout(Duration::from_secs(20), joined_rx)
         .await
         .map_err(|_| "入室がタイムアウトしました".to_string())?
         .map_err(|_| "接続が切れました".to_string())??;
@@ -210,14 +206,12 @@ fn pcm_level(pcm: &[i16]) -> f32 {
 
 async fn run_actor(
     server_url: String,
-    ws: WsStream,
     join_msg: ClientMessage,
     config: CallConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<CallEvent>,
     joined_tx: oneshot::Sender<Result<(PeerId, Vec<PeerInfo>), String>>,
 ) {
-    let send = |msg: &ClientMessage| serde_json::to_string(msg).unwrap_or_default();
     let api = match build_api() {
         Ok(api) => Arc::new(api),
         Err(e) => {
@@ -236,53 +230,38 @@ async fn run_actor(
     let mut h264_enc: Option<H264Encoder> = None;
     let mut last_level_at = Instant::now() - Duration::from_secs(1);
     let mut attempt: u32 = 0;
-    let mut next_ws = Some(ws);
 
     // 切断したら同じ部屋へ自動で再入室する（Wi-Fi の瞬断対策）。
     'reconnect: loop {
-        let ws = match next_ws.take() {
-            Some(ws) => ws,
-            None => match tokio_tungstenite::connect_async(&server_url).await {
-                Ok((ws, _)) => ws,
-                Err(_) => {
-                    // 接続自体が失敗。待って再試行（Leave は待機中に受ける）。
-                    attempt += 1;
-                    let delay = reconnect_delay_secs(attempt);
-                    let _ = events.send(CallEvent::Reconnecting {
-                        attempt,
-                        delay_secs: delay,
-                    });
-                    if wait_or_leave(&mut cmd_rx, &mut muted, &mut sharing, &mut pacer, delay).await
-                    {
-                        break 'reconnect;
-                    }
-                    continue 'reconnect;
+        let transport = match mqtt_signaling::connect(&server_url, &join_msg).await {
+            Ok(transport) => transport,
+            Err(e) => {
+                if let Some(tx) = joined_tx.take() {
+                    let _ = tx.send(Err(e));
+                    return;
                 }
-            },
+                attempt += 1;
+                let delay = reconnect_delay_secs(attempt);
+                let _ = events.send(CallEvent::Reconnecting {
+                    attempt,
+                    delay_secs: delay,
+                });
+                if wait_or_leave(&mut cmd_rx, &mut muted, &mut sharing, &mut pacer, delay).await {
+                    break 'reconnect;
+                }
+                continue 'reconnect;
+            }
         };
-        let (mut ws_tx, mut ws_rx) = ws.split();
-        if ws_tx
-            .send(Message::Text(send(&join_msg).into()))
-            .await
-            .is_err()
-        {
-            if let Some(tx) = joined_tx.take() {
-                let _ = tx.send(Err("入室メッセージを送れませんでした".into()));
-                return;
-            }
-            attempt += 1;
-            let delay = reconnect_delay_secs(attempt);
-            let _ = events.send(CallEvent::Reconnecting {
-                attempt,
-                delay_secs: delay,
-            });
-            if wait_or_leave(&mut cmd_rx, &mut muted, &mut sharing, &mut pacer, delay).await {
-                break 'reconnect;
-            }
-            continue 'reconnect;
-        }
+        let mqtt_signaling::Transport {
+            incoming: mut in_rx,
+            outgoing: out_tx,
+        } = transport;
 
         let mut session = CallSession::new();
+        if mqtt_signaling::is_public_url(&server_url) {
+            // 公開ブローカーは入室順が保証されないので ID 順で offer を決める。
+            session.set_offer_rule(OfferRule::SmallerPeerId);
+        }
         let mut peers: HashMap<PeerId, PeerConn> = HashMap::new();
         let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<(PeerId, SignalPayload)>();
         let mut join_rejected = false;
@@ -290,9 +269,8 @@ async fn run_actor(
 
         loop {
             tokio::select! {
-                incoming = ws_rx.next() => {
-                    let Some(Ok(Message::Text(text))) = incoming else { break };
-                    let Ok(msg) = serde_json::from_str::<ServerMessage>(&text) else { continue };
+                incoming = in_rx.recv() => {
+                    let Some(msg) = incoming else { break };
                     if let ServerMessage::Joined { peer_id, peers: existing, .. } = &msg {
                         attempt = 0;
                         if let Some(tx) = joined_tx.take() {
@@ -305,12 +283,12 @@ async fn run_actor(
                         // 再入室時はミュート/共有状態を相手へ伝え直す。
                         if muted {
                             if let Some(m) = session.set_muted(true) {
-                                let _ = ws_tx.send(Message::Text(send(&m).into())).await;
+                                let _ = out_tx.send(m);
                             }
                         }
                         if sharing {
                             if let Some(m) = session.set_sharing(true) {
-                                let _ = ws_tx.send(Message::Text(send(&m).into())).await;
+                                let _ = out_tx.send(m);
                             }
                         }
                     }
@@ -325,14 +303,14 @@ async fn run_actor(
                     }
                     for action in session.handle(msg) {
                         handle_action(
-                            action, &api, &config, &mut peers, &ice_tx, &events, &mut ws_tx,
+                            action, &api, &config, &mut peers, &ice_tx, &events, &out_tx,
                         ).await;
                     }
                     if join_rejected { break; }
                 }
                 Some((to, payload)) = ice_rx.recv() => {
                     let msg = ClientMessage::Signal { to, payload };
-                    let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                    let _ = out_tx.send(msg);
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -346,7 +324,7 @@ async fn run_actor(
                                 let _ = events.send(CallEvent::SelfLevel(0.0));
                             }
                             if let Some(msg) = session.set_muted(m) {
-                                let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                                let _ = out_tx.send(msg);
                             }
                         }
                         Some(Command::SetSharing(s, profile)) => {
@@ -356,7 +334,7 @@ async fn run_actor(
                                 h264_enc = H264Encoder::new(pacer.profile()).ok();
                             }
                             if let Some(msg) = session.set_sharing(s) {
-                                let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                                let _ = out_tx.send(msg);
                             }
                         }
                         Some(Command::AudioPcm(pcm)) => {
@@ -430,7 +408,7 @@ async fn run_actor(
                         Some(Command::Leave) | None => {
                             leave_requested = true;
                             let msg = session.leave();
-                            let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
+                            let _ = out_tx.send(msg);
                             break;
                         }
                     }
@@ -441,7 +419,8 @@ async fn run_actor(
         for (_, peer) in peers.drain() {
             let _ = peer.pc.close().await;
         }
-        let _ = ws_tx.close().await;
+        drop(out_tx);
+        drop(in_rx);
 
         if leave_requested || join_rejected {
             break 'reconnect;
@@ -527,17 +506,17 @@ async fn handle_action(
     peers: &mut HashMap<PeerId, PeerConn>,
     ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
     events: &mpsc::UnboundedSender<CallEvent>,
-    ws_tx: &mut futures_util::stream::SplitSink<WsStream, Message>,
+    out_tx: &mpsc::UnboundedSender<ClientMessage>,
 ) {
     match action {
         SessionAction::CreateOffer { to } => {
-            if let Err(e) = start_offer(api, config, peers, ice_tx, events, ws_tx, &to).await {
+            if let Err(e) = start_offer(api, config, peers, ice_tx, events, out_tx, &to).await {
                 let _ = events.send(CallEvent::Error(e));
             }
         }
         SessionAction::DeliverSignal { from, payload } => {
             if let Err(e) =
-                deliver_signal(api, config, peers, ice_tx, events, ws_tx, &from, payload).await
+                deliver_signal(api, config, peers, ice_tx, events, out_tx, &from, payload).await
             {
                 let _ = events.send(CallEvent::Error(e));
             }
@@ -741,7 +720,7 @@ async fn start_offer(
     peers: &mut HashMap<PeerId, PeerConn>,
     ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
     events: &mpsc::UnboundedSender<CallEvent>,
-    ws_tx: &mut futures_util::stream::SplitSink<WsStream, Message>,
+    out_tx: &mpsc::UnboundedSender<ClientMessage>,
     to: &PeerId,
 ) -> Result<(), String> {
     if !peers.contains_key(to) {
@@ -759,7 +738,7 @@ async fn start_offer(
         .set_local_description(offer)
         .await
         .map_err(|e| e.to_string())?;
-    send_signal(ws_tx, to, SignalPayload::Offer { sdp }).await;
+    send_signal(out_tx, to, SignalPayload::Offer { sdp }).await;
     Ok(())
 }
 
@@ -770,7 +749,7 @@ async fn deliver_signal(
     peers: &mut HashMap<PeerId, PeerConn>,
     ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
     events: &mpsc::UnboundedSender<CallEvent>,
-    ws_tx: &mut futures_util::stream::SplitSink<WsStream, Message>,
+    out_tx: &mpsc::UnboundedSender<ClientMessage>,
     from: &PeerId,
     payload: SignalPayload,
 ) -> Result<(), String> {
@@ -799,7 +778,7 @@ async fn deliver_signal(
                 .set_local_description(answer)
                 .await
                 .map_err(|e| e.to_string())?;
-            send_signal(ws_tx, from, SignalPayload::Answer { sdp }).await;
+            send_signal(out_tx, from, SignalPayload::Answer { sdp }).await;
         }
         SignalPayload::Answer { sdp } => {
             if let Some(peer) = peers.get_mut(from) {
@@ -845,17 +824,14 @@ async fn flush_ice(peer: &mut PeerConn) {
 }
 
 async fn send_signal(
-    ws_tx: &mut futures_util::stream::SplitSink<WsStream, Message>,
+    out_tx: &mpsc::UnboundedSender<ClientMessage>,
     to: &PeerId,
     payload: SignalPayload,
 ) {
-    let msg = ClientMessage::Signal {
+    let _ = out_tx.send(ClientMessage::Signal {
         to: to.clone(),
         payload,
-    };
-    if let Ok(text) = serde_json::to_string(&msg) {
-        let _ = ws_tx.send(Message::Text(text.into())).await;
-    }
+    });
 }
 
 #[cfg(test)]

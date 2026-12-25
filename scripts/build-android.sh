@@ -50,7 +50,25 @@ run_logged() {
 
 # rust-cache に残った古い CMake キャッシュ（armv7 既定）が ABI を固定するため消す
 rm -rf target/aarch64-linux-android/release/build/audiopus_sys*
-run_logged cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p kotori-android
+run_logged cargo ndk -t arm64-v8a --platform 28 -o android/app/src/main/jniLibs build --release -p kotori-android
+
+# .so が本当に置かれたか確認（無いまま apk を作ると実機で「未同梱」になる）
+SO_PATH="android/app/src/main/jniLibs/arm64-v8a/libkotori_android.so"
+if [ ! -s "$SO_PATH" ]; then
+  echo "::error::$SO_PATH がありません。cargo-ndk の出力先を確認してください"
+  find android/app/src/main/jniLibs -type f || true
+  exit 1
+fi
+ls -lh "$SO_PATH"
 
 run_logged gradle -p android assembleDebug --stacktrace
-ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+APK="android/app/build/outputs/apk/debug/app-debug.apk"
+ls -lh "$APK"
+# apk の中に arm64 の .so が入っているか最終検証（実機バグの再発防止）
+if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/libkotori_android.so"; then
+  echo "::error::apk 内に lib/arm64-v8a/libkotori_android.so がありません"
+  unzip -l "$APK" | grep -i "lib/" || true
+  exit 1
+fi
+echo "OK: apk contains lib/arm64-v8a/libkotori_android.so"
+unzip -l "$APK" | grep "lib/arm64-v8a/"

@@ -37,6 +37,12 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    packaging {
+        jniLibs {
+            // Android 9 (MediaPad M5) で確実に .so を展開して読み込めるようにする。
+            useLegacyPackaging = true
+        }
+    }
     // Rust の .so は CI / 手元ビルドで app/src/main/jniLibs/arm64-v8a/ に置く。
     // 手順は README の「APKのビルド」を参照。
 }

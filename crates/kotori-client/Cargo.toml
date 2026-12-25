@@ -12,11 +12,13 @@ kotori-core = { path = "../kotori-core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 webrtc = "0.17"
 opus = "0.3"
 openh264 = "0.6"
 bytes = "1"
+getrandom = "0.3"
 
 [dev-dependencies]
 kotori-signaling = { path = "../kotori-signaling" }

@@ -12,7 +12,21 @@ use serde::{Deserialize, Serialize};
 /// P2P mesh の実用上限。これを超えると各自の上り帯域が厳しくなる。
 pub const MAX_PEERS_PER_ROOM: usize = 8;
 
-/// ルームコード。友達に口頭・チャットで伝えやすい 4〜8 文字の英数字。
+/// ログイン不要モードの既定シグナリング経路（EMQX 公開 MQTT ブローカー）。
+/// アカウント登録なしで誰でも接続できる公開ブローカーを、接続情報
+/// （SDP / ICE）の中継だけに使う。音声・画面は WebRTC で直接届く。
+/// 公開ブローカーは学習・テスト用で稼働保証がなく、トピック名を知る人は
+/// 中継内容を見られるため、部屋コードは推測できない長さにする
+/// （[`RoomCode::generate_secret`]）。招待文を知らない人は部屋を見つけられない。
+pub const PUBLIC_SIGNALING_URL: &str = "mqtts://broker.emqx.io:8084/mqtt";
+
+/// この URL がログイン不要モード（公開 MQTT ブローカー経由）かどうか。
+pub fn is_public_signaling_url(url: &str) -> bool {
+    url.starts_with("mqtt://") || url.starts_with("mqtts://")
+}
+
+/// ルームコード。LAN/Tailscale 用は口頭で伝えやすい 4〜8 文字、
+/// ログイン不要モード用は推測防止のため 20 文字の秘密コードを使う。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RoomCode(String);
@@ -26,7 +40,7 @@ impl RoomCode {
             .filter(|c| !c.is_whitespace() && *c != '-')
             .map(|c| c.to_ascii_uppercase())
             .collect();
-        if !(4..=8).contains(&normalized.len())
+        if !(4..=32).contains(&normalized.len())
             || !normalized.chars().all(|c| c.is_ascii_alphanumeric())
         {
             return Err(ProtocolError::InvalidRoomCode);
@@ -69,6 +83,36 @@ impl RoomCode {
             *byte = (z ^ (z >> 31)) as u8;
         }
         Self::from_entropy(entropy)
+    }
+
+    /// ログイン不要モード用の秘密コード（20文字・約100bit）。
+    /// 公開ブローカー上ではこのコード自体が部屋の鍵になるので、
+    /// OS の暗号学的乱数で作る。招待文に含めて友達へ渡す前提で、
+    /// 口頭で読み上げる用途ではない。
+    pub fn generate_secret() -> Self {
+        const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut entropy = [0u8; 20];
+        if getrandom::fill(&mut entropy).is_err() {
+            // OS乱数が使えない異常時は時刻ベースへ落とす（接続自体は止めない）。
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let mut state = nanos ^ ((std::process::id() as u64) << 32);
+            for byte in &mut entropy {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                *byte = (z ^ (z >> 31)) as u8;
+            }
+        }
+        Self(
+            entropy
+                .iter()
+                .map(|b| ALPHABET[(b & 0x1f) as usize] as char)
+                .collect(),
+        )
     }
 
     pub fn as_str(&self) -> &str {
@@ -177,7 +221,7 @@ impl std::fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidRoomCode => {
-                write!(f, "ルームコードは4〜8文字の英数字で入力してください")
+                write!(f, "ルームコードは4〜32文字の英数字で入力してください")
             }
             Self::InvalidDisplayName => write!(f, "表示名は1〜32文字で入力してください"),
         }
@@ -228,11 +272,17 @@ impl Invite {
         let server_url = text
             .split_whitespace()
             .map(|w| w.trim_matches(|c: char| "、。,.）)】」\"'".contains(c)))
-            .find(|w| w.starts_with("ws://") || w.starts_with("wss://"))?
+            .find(|w| {
+                w.starts_with("ws://")
+                    || w.starts_with("wss://")
+                    || w.starts_with("mqtt://")
+                    || w.starts_with("mqtts://")
+            })?
             .to_string();
         let rest = text.replace(&server_url, " ");
-        // 「ルームコード: ABC123」優先、無ければ英数字4〜8文字の単語。
-        let mut fallback = None;
+        // 「ルームコード: ABC123」優先。ログイン不要モードの20文字秘密コードも
+        // ここで拾う（英数字と数字を含む長い単語を優先する）。
+        let mut fallback: Option<RoomCode> = None;
         for word in rest.split(|c: char| c.is_whitespace() || "：:、,。".contains(c)) {
             let word = word.trim_matches(|c: char| "（）()【】「」\"'".contains(c));
             if word.is_empty() || word.eq_ignore_ascii_case("kotori") || word == "Callで話そう🐦"
@@ -243,11 +293,22 @@ impl Invite {
                 // 数字だけ・小文字だけの英単語は誤検出しやすいので後回し。
                 let has_digit = word.chars().any(|c| c.is_ascii_digit());
                 let has_upper = word.chars().any(|c| c.is_ascii_uppercase());
-                if has_digit && has_upper {
+                if has_digit && has_upper && word.len() >= 12 {
                     return Some(Self {
                         server_url,
                         room_code: code,
                     });
+                }
+                if has_digit && has_upper {
+                    // 短いコードは後続に長い秘密コードが無いか見てから決める。
+                    if fallback
+                        .as_ref()
+                        .map(|c| c.as_str().len() < code.as_str().len())
+                        .unwrap_or(true)
+                    {
+                        fallback = Some(code);
+                    }
+                    continue;
                 }
                 fallback.get_or_insert(code);
             }
@@ -299,7 +360,7 @@ mod tests {
     #[test]
     fn room_code_rejects_bad_input() {
         assert!(RoomCode::parse("abc").is_err()); // 短すぎる
-        assert!(RoomCode::parse("abcdefghi").is_err()); // 長すぎる
+        assert!(RoomCode::parse("abcdefghijklmnopqrstuvwxyzabcdefg").is_err()); // 長すぎる
         assert!(RoomCode::parse("あいうえ").is_err()); // 英数字以外
         assert!(RoomCode::parse("").is_err());
     }
@@ -325,6 +386,26 @@ mod tests {
             assert!(!code.contains(['0', 'O', '1', 'I']));
             assert_eq!(RoomCode::parse(code).unwrap().as_str(), code);
         }
+    }
+
+    #[test]
+    fn secret_room_code_is_long_and_valid() {
+        let a = RoomCode::generate_secret();
+        let b = RoomCode::generate_secret();
+        assert_eq!(a.as_str().len(), 20);
+        assert_ne!(a, b);
+        assert_eq!(RoomCode::parse(a.as_str()).unwrap(), a);
+        assert!(is_public_signaling_url(PUBLIC_SIGNALING_URL));
+        assert!(!is_public_signaling_url("ws://100.1.2.3:8080/ws"));
+    }
+
+    #[test]
+    fn public_invite_roundtrip() {
+        let invite = Invite {
+            server_url: PUBLIC_SIGNALING_URL.into(),
+            room_code: RoomCode::generate_secret(),
+        };
+        assert_eq!(Invite::parse(&invite.to_text()), Some(invite));
     }
 
     #[test]

@@ -26,13 +26,19 @@ final class CallViewModel: ObservableObject {
 
     init() {
         displayName = UserDefaults.standard.string(forKey: "displayName") ?? ""
-        serverURL = UserDefaults.standard.string(forKey: "serverURL") ?? ""
+        // 既定はログイン不要モード（公開ブローカー）。保存済みが ws:// の
+        // 旧設定でも、部屋を作る時は公開ブローカーへ切り替える。
+        serverURL = UserDefaults.standard.string(forKey: "serverURL")
+            ?? Self.publicSignalingURL
     }
 
-    /// 部屋を作る: コードを自動生成して、その部屋へ入る。
-    /// シグナリングサーバー自体はホスト（ふだんは Windows 版）が起動している
-    /// 前提で、iOS 版はサーバーを内蔵していない（ios/README.md 参照）。
+    /// ログイン不要モードの公開ブローカー（kotori-protocol と同じ値）。
+    static let publicSignalingURL = "mqtts://broker.emqx.io:8084/mqtt"
+
+    /// 部屋を作る: 秘密コードを生成し、ログイン不要モードでそのまま入る。
+    /// 友達は招待文を貼るだけ（アカウントもポート開放も不要）。
     func createRoom() {
+        serverURL = Self.publicSignalingURL
         roomCode = NativeBridge.generateRoomCode()
         join()
     }
@@ -45,8 +51,10 @@ final class CallViewModel: ObservableObject {
             message = "表示名を入れてね"
             return
         }
-        guard server.hasPrefix("ws://") || server.hasPrefix("wss://") else {
-            message = "サーバーURLは ws://100.x.x.x:8080/ws の形で入れてね（ホストの招待文にあるよ）"
+        guard server.hasPrefix("ws://") || server.hasPrefix("wss://")
+            || server.hasPrefix("mqtt://") || server.hasPrefix("mqtts://")
+        else {
+            message = "サーバーURLは招待文にある接続先をそのまま入れてね"
             return
         }
         guard !code.isEmpty else {
@@ -101,18 +109,20 @@ final class CallViewModel: ObservableObject {
     /// クリップボードの招待文からサーバーURLとルームコードを読み取る。
     func pasteInvite() {
         let text = UIPasteboard.general.string ?? ""
-        guard let serverRange = text.range(of: "wss?://[^\\s、。]+", options: .regularExpression) else {
+        guard let serverRange = text.range(
+            of: "(?:wss?|mqtts?)://[^\\s、。]+", options: .regularExpression)
+        else {
             message = "招待文からサーバーとコードを読み取れませんでした"
             return
         }
         let server = String(text[serverRange])
         let rest = text.replacingOccurrences(of: server, with: " ")
         let words = rest.components(separatedBy: CharacterSet.alphanumerics.inverted)
-        guard let code = words.first(where: { word in
-            (4...8).contains(word.count)
+        guard let code = words.filter({ word in
+            (4...32).contains(word.count)
                 && word.contains(where: { $0.isNumber })
                 && word.contains(where: { $0.isUppercase })
-        }) else {
+        }).max(by: { $0.count < $1.count }) else {
             message = "招待文からサーバーとコードを読み取れませんでした"
             return
         }

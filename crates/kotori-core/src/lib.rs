@@ -21,6 +21,8 @@ pub fn is_tailscale_ipv4(ip: std::net::Ipv4Addr) -> bool {
 /// 招待文に載せる接続先の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InviteKind {
+    /// ログイン不要モード（公開ブローカー経由、ポート開放もログインも不要）
+    Public,
     /// Tailscale経由（ポート開放不要、インターネット越しOK）
     Tailscale,
     /// 同じWi-Fi/LAN内向け

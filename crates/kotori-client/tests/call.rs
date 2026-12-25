@@ -216,3 +216,39 @@ async fn client_reconnects_after_connection_drops() {
     a.leave();
     accept_task2.abort();
 }
+
+/// ログイン不要モード（公開 MQTT ブローカー）への実接続テスト。
+/// 外部ネットワークが塞がれた環境では明示的にスキップする（CIでは実行される）。
+#[tokio::test(flavor = "multi_thread")]
+async fn public_mqtt_two_clients_join() {
+    let code = kotori_protocol::RoomCode::generate_secret();
+    let url = kotori_protocol::PUBLIC_SIGNALING_URL;
+    let mut a = match join_room(url, code.as_str(), "あお", local_config()).await {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("SKIP: 公開ブローカーへ接続できない環境のため省略: {e}");
+            return;
+        }
+    };
+    assert!(a.peers.is_empty());
+    let b = join_room(url, code.as_str(), "友達", local_config())
+        .await
+        .unwrap();
+    assert_eq!(b.peers.len(), 1);
+    assert_eq!(b.peers[0].display_name, "あお");
+
+    let mut saw_joined = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && !saw_joined {
+        if let Ok(Some(CallEvent::PeerJoined(peer))) =
+            tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await
+        {
+            assert_eq!(peer.display_name, "友達");
+            saw_joined = true;
+        }
+    }
+    assert!(saw_joined, "公開ブローカー経由で PeerJoined が届かなかった");
+    b.leave();
+    a.leave();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}

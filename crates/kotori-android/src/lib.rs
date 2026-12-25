@@ -323,13 +323,13 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_version(
     java_string(&env, concat!("kotori-core ", env!("CARGO_PKG_VERSION")))
 }
 
-/// NativeBridge.generateRoomCode() に対応。「部屋を作る」用のランダムコード。
+/// NativeBridge.generateRoomCode() に対応。「部屋を作る」用の秘密コード（20文字、ログイン不要モード用）。
 #[no_mangle]
 pub extern "system" fn Java_app_kotoricall_NativeBridge_generateRoomCode(
     env: JNIEnv,
     _this: JObject,
 ) -> jstring {
-    java_string(&env, RoomCode::generate().as_str())
+    java_string(&env, RoomCode::generate_secret().as_str())
 }
 
 /// NativeBridge.joinRoom(serverUrl, roomCode, displayName) に対応。
