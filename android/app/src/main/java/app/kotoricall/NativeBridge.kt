@@ -43,6 +43,9 @@ object NativeBridge {
     /** 参加者・接続状態の表示用文字列。 */
     external fun statusText(): String
 
+    /** Rust側で入室中か。サーバー切断時にUIを未接続へ戻す同期用。 */
+    external fun isJoined(): Boolean
+
     /** 最新の相手画面RGBA。新しいフレームが無ければ null。寸法は videoWidth/Height。 */
     external fun pollVideoFrame(): ByteArray?
 

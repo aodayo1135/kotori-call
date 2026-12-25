@@ -1,0 +1,288 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		000000000000000000000B01 /* KotoriCallApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F01 /* KotoriCallApp.swift */; };
+		000000000000000000000B02 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F02 /* ContentView.swift */; };
+		000000000000000000000B03 /* CallViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F03 /* CallViewModel.swift */; };
+		000000000000000000000B04 /* NativeBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F04 /* NativeBridge.swift */; };
+		000000000000000000000B05 /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F05 /* AudioEngine.swift */; };
+		000000000000000000000B06 /* BroadcastPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F06 /* BroadcastPickerView.swift */; };
+		000000000000000000000B07 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F07 /* Theme.swift */; };
+		000000000000000000000B11 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F11 /* LaunchScreen.storyboard */; };
+		000000000000000000000B12 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F12 /* Assets.xcassets */; };
+		000000000000000000000B14 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F14 /* Security.framework */; };
+		000000000000000000000B15 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 000000000000000000000F15 /* SystemConfiguration.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		000000000000000000000F01 /* KotoriCallApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KotoriCallApp.swift; sourceTree = "<group>"; };
+		000000000000000000000F02 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		000000000000000000000F03 /* CallViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallViewModel.swift; sourceTree = "<group>"; };
+		000000000000000000000F04 /* NativeBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeBridge.swift; sourceTree = "<group>"; };
+		000000000000000000000F05 /* AudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioEngine.swift; sourceTree = "<group>"; };
+		000000000000000000000F06 /* BroadcastPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastPickerView.swift; sourceTree = "<group>"; };
+		000000000000000000000F07 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		000000000000000000000F08 /* kotori_ios.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = kotori_ios.h; sourceTree = "<group>"; };
+		000000000000000000000F09 /* Kotori-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Kotori-Bridging-Header.h"; sourceTree = "<group>"; };
+		000000000000000000000F10 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		000000000000000000000F11 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
+		000000000000000000000F12 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		000000000000000000000F13 /* KotoriCall.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KotoriCall.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		000000000000000000000F14 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		000000000000000000000F15 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		000000000000000000000803 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				000000000000000000000B14 /* Security.framework in Frameworks */,
+				000000000000000000000B15 /* SystemConfiguration.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		000000000000000000000601 = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000602 /* KotoriCall */,
+				000000000000000000000604 /* Frameworks */,
+				000000000000000000000603 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		000000000000000000000602 /* KotoriCall */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000F01 /* KotoriCallApp.swift */,
+				000000000000000000000F02 /* ContentView.swift */,
+				000000000000000000000F03 /* CallViewModel.swift */,
+				000000000000000000000F04 /* NativeBridge.swift */,
+				000000000000000000000F05 /* AudioEngine.swift */,
+				000000000000000000000F06 /* BroadcastPickerView.swift */,
+				000000000000000000000F07 /* Theme.swift */,
+				000000000000000000000F08 /* kotori_ios.h */,
+				000000000000000000000F09 /* Kotori-Bridging-Header.h */,
+				000000000000000000000F12 /* Assets.xcassets */,
+				000000000000000000000F11 /* LaunchScreen.storyboard */,
+				000000000000000000000F10 /* Info.plist */,
+			);
+			path = KotoriCall;
+			sourceTree = "<group>";
+		};
+		000000000000000000000603 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000F13 /* KotoriCall.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		000000000000000000000604 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000F14 /* Security.framework */,
+				000000000000000000000F15 /* SystemConfiguration.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		000000000000000000000701 /* KotoriCall */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 000000000000000000000A02 /* Build configuration list for PBXNativeTarget "KotoriCall" */;
+			buildPhases = (
+				000000000000000000000801 /* Sources */,
+				000000000000000000000803 /* Frameworks */,
+				000000000000000000000802 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KotoriCall;
+			productName = KotoriCall;
+			productReference = 000000000000000000000F13 /* KotoriCall.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		000000000000000000000702 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					000000000000000000000701 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = 000000000000000000000A01 /* Build configuration list for PBXProject "KotoriCall" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = ja;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				ja,
+				Base,
+			);
+			mainGroup = 000000000000000000000601;
+			productRefGroup = 000000000000000000000603 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				000000000000000000000701 /* KotoriCall */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		000000000000000000000802 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				000000000000000000000B11 /* LaunchScreen.storyboard in Resources */,
+				000000000000000000000B12 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		000000000000000000000801 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				000000000000000000000B01 /* KotoriCallApp.swift in Sources */,
+				000000000000000000000B02 /* ContentView.swift in Sources */,
+				000000000000000000000B03 /* CallViewModel.swift in Sources */,
+				000000000000000000000B04 /* NativeBridge.swift in Sources */,
+				000000000000000000000B05 /* AudioEngine.swift in Sources */,
+				000000000000000000000B06 /* BroadcastPickerView.swift in Sources */,
+				000000000000000000000B07 /* Theme.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		000000000000000000000901 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+			};
+			name = Debug;
+		};
+		000000000000000000000902 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+			};
+			name = Release;
+		};
+		000000000000000000000903 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/KotoriCall";
+				INFOPLIST_FILE = KotoriCall/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				LIBRARY_SEARCH_PATHS = (
+					"$(SRCROOT)/../target/aarch64-apple-ios/release",
+					"$(SRCROOT)/../target/aarch64-apple-ios-sim/release",
+				);
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = "-lkotori_ios -lc++";
+				PRODUCT_BUNDLE_IDENTIFIER = app.kotoricall;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = "KotoriCall/Kotori-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		000000000000000000000904 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/KotoriCall";
+				INFOPLIST_FILE = KotoriCall/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				LIBRARY_SEARCH_PATHS = (
+					"$(SRCROOT)/../target/aarch64-apple-ios/release",
+					"$(SRCROOT)/../target/aarch64-apple-ios-sim/release",
+				);
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = "-lkotori_ios -lc++";
+				PRODUCT_BUNDLE_IDENTIFIER = app.kotoricall;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = "KotoriCall/Kotori-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		000000000000000000000A01 /* Build configuration list for PBXProject "KotoriCall" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				000000000000000000000901 /* Debug */,
+				000000000000000000000902 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000A02 /* Build configuration list for PBXNativeTarget "KotoriCall" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				000000000000000000000903 /* Debug */,
+				000000000000000000000904 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 000000000000000000000702 /* Project object */;
+}

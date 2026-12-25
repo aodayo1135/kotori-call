@@ -46,6 +46,8 @@ struct Shared {
     self_id: String,
     peers: Vec<PeerInfo>,
     connected: Vec<PeerId>,
+    self_speaking: bool,
+    speaking: Vec<PeerId>,
     muted: bool,
     sharing: bool,
     /// 再生待ちPCM（48kHzモノラル、ミックス済み）。
@@ -65,6 +67,8 @@ impl Shared {
             self_id: String::new(),
             peers: Vec::new(),
             connected: Vec::new(),
+            self_speaking: false,
+            speaking: Vec::new(),
             muted: false,
             sharing: false,
             audio: VecDeque::new(),
@@ -80,6 +84,8 @@ impl Shared {
         self.self_id.clear();
         self.peers.clear();
         self.connected.clear();
+        self.self_speaking = false;
+        self.speaking.clear();
         self.muted = false;
         self.sharing = false;
         self.audio.clear();
@@ -97,7 +103,11 @@ impl Shared {
             };
         }
         let mut text = format!("入室中（参加者{}人）", self.peers.len() + 1);
-        let mut me = "自分".to_string();
+        let mut me = if self.self_speaking && !self.muted {
+            "🟢 自分・🎙話してます".to_string()
+        } else {
+            "自分".to_string()
+        };
         if self.muted {
             me.push_str("・ミュート中");
         }
@@ -106,7 +116,12 @@ impl Shared {
         }
         text.push_str(&format!("\n{me}"));
         for peer in &self.peers {
-            let mut line = format!("\n{}", peer.display_name);
+            let speaking = self.speaking.contains(&peer.peer_id) && !peer.muted;
+            let mut line = if speaking {
+                format!("\n🟢 {}・🎙話してます", peer.display_name)
+            } else {
+                format!("\n{}", peer.display_name)
+            };
             line.push_str(if self.connected.contains(&peer.peer_id) {
                 "・接続済"
             } else {
@@ -188,6 +203,8 @@ async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>)
                 shared.joined = true;
                 shared.self_id = peer_id;
                 shared.peers = peers;
+                shared.self_speaking = false;
+                shared.speaking.clear();
                 shared.note.clear();
             }
             CallEvent::PeerJoined(peer) => {
@@ -201,14 +218,32 @@ async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>)
                 let mut shared = lock_shared();
                 shared.peers.retain(|p| p.peer_id != peer_id);
                 shared.connected.retain(|id| id != &peer_id);
+                shared.speaking.retain(|id| id != &peer_id);
             }
             CallEvent::PeerState(peer) => {
                 let mut shared = lock_shared();
+                if peer.muted {
+                    shared.speaking.retain(|id| id != &peer.peer_id);
+                }
                 if let Some(existing) = shared.peers.iter_mut().find(|p| p.peer_id == peer.peer_id)
                 {
                     *existing = peer;
                 } else {
                     shared.peers.push(peer);
+                }
+            }
+            CallEvent::SelfSpeaking(speaking) => {
+                let mut shared = lock_shared();
+                shared.self_speaking = speaking && !shared.muted;
+            }
+            CallEvent::PeerSpeaking { peer_id, speaking } => {
+                let mut shared = lock_shared();
+                if speaking {
+                    if !shared.speaking.contains(&peer_id) {
+                        shared.speaking.push(peer_id);
+                    }
+                } else {
+                    shared.speaking.retain(|id| id != &peer_id);
                 }
             }
             CallEvent::RemoteAudio { pcm, .. } => {
@@ -359,7 +394,13 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_setMuted(
     muted: jboolean,
 ) {
     let muted = muted != 0;
-    lock_shared().muted = muted;
+    {
+        let mut shared = lock_shared();
+        shared.muted = muted;
+        if muted {
+            shared.self_speaking = false;
+        }
+    }
     if let Some(state) = lock_call().as_ref() {
         state.handle.set_muted(muted);
     }
@@ -472,6 +513,16 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_pollAudioPcm(
     array.into_raw()
 }
 
+/// NativeBridge.isJoined() に対応。サーバー側で切断された場合に
+/// Kotlin 側の入室中表示・ボタンを戻すための同期用。
+#[no_mangle]
+pub extern "system" fn Java_app_kotoricall_NativeBridge_isJoined(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jboolean {
+    lock_shared().joined as jboolean
+}
+
 /// NativeBridge.statusText() に対応。参加者・接続状態の表示用文字列。
 #[no_mangle]
 pub extern "system" fn Java_app_kotoricall_NativeBridge_statusText(
@@ -539,6 +590,32 @@ mod tests {
     }
 
     #[test]
+    fn reset_clears_joined_state_so_user_can_rejoin() {
+        // 切断・退出後は入室中フラグや参加者が残らず、再入室できる状態に戻ること
+        let mut shared = Shared::new();
+        shared.joined = true;
+        shared.muted = true;
+        shared.sharing = true;
+        shared.peers.push(PeerInfo {
+            peer_id: "p1".into(),
+            display_name: "あお".into(),
+            muted: false,
+            sharing: true,
+        });
+        shared.video = Some((2, 2, vec![0; 16]));
+        shared.video_dims = (2, 2);
+
+        shared.reset("切断されました");
+
+        assert!(!shared.joined);
+        assert!(!shared.muted);
+        assert!(!shared.sharing);
+        assert!(shared.peers.is_empty());
+        assert!(shared.video.is_none());
+        assert_eq!(shared.status_text(), "切断されました");
+    }
+
+    #[test]
     fn status_text_reflects_peers() {
         let mut shared = Shared::new();
         assert_eq!(shared.status_text(), "未接続");
@@ -552,5 +629,12 @@ mod tests {
         let text = shared.status_text();
         assert!(text.contains("参加者2人"));
         assert!(text.contains("あお・接続中…・ミュート中"));
+
+        shared.self_speaking = true;
+        shared.peers[0].muted = false;
+        shared.speaking.push("p1".into());
+        let text = shared.status_text();
+        assert!(text.contains("🟢 自分・🎙話してます"));
+        assert!(text.contains("🟢 あお・🎙話してます・接続中…"));
     }
 }

@@ -2,6 +2,7 @@ package app.kotoricall
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -16,10 +17,12 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -53,10 +56,13 @@ class MainActivity : Activity() {
     private lateinit var shareButton: Button
     private lateinit var remoteView: ImageView
     private lateinit var tailscaleLabel: TextView
+    private lateinit var tailscaleButton: Button
 
     private var nativeOk = false
     @Volatile private var joined = false
     @Volatile private var joining = false
+    /** 退出処理中。完了前に再入室すると古い退出が新しい通話を殺すため止める。 */
+    @Volatile private var leaving = false
     /** マイク権限待ちの「部屋を作る」か（許可後に生成コードで入室する）。 */
     private var pendingCreate = false
     @Volatile private var muted = false
@@ -173,12 +179,21 @@ class MainActivity : Activity() {
         root.addView(status)
 
         // Tailscale案内（ポート開放なしでインターネット越しの友達とつながる方法）
+        // 未接続なら目立つインストールボタン、接続済み（100.x検出）ならボタンは隠す
         tailscaleLabel = TextView(this).apply {
             textSize = 13f
             setTextColor(muted)
         }
         root.addView(tailscaleLabel)
-        refreshTailscaleLabel()
+        tailscaleButton = Button(this).apply {
+            text = "⬇ Tailscaleをインストール"
+            textSize = 18f
+            backgroundTintList = ColorStateList.valueOf(leaf)
+            setTextColor(Color.WHITE)
+            setOnClickListener { openTailscaleInstall() }
+        }
+        root.addView(tailscaleButton)
+        refreshTailscaleUi()
 
         remoteView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -197,7 +212,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (::tailscaleLabel.isInitialized) refreshTailscaleLabel()
+        // Playストア／Tailscaleから戻ってきた時に接続状態へ追従する
+        if (::tailscaleLabel.isInitialized && ::tailscaleButton.isInitialized) {
+            refreshTailscaleUi()
+        }
         uiHandler.removeCallbacks(uiTick)
         uiHandler.post(uiTick)
     }
@@ -226,6 +244,22 @@ class MainActivity : Activity() {
 
     private fun refreshUi() {
         if (!nativeOk) return
+        // サーバー側で切断されたら、入室中表示・ボタン・マイクを未接続へ戻す。
+        // 戻さないと「退出」を押すまで再入室できないまま固まる。
+        if (joined && !joining && !leaving && !NativeBridge.isJoined()) {
+            joined = false
+            muted = false
+            stopAudioThreads()
+            if (CallService.isSharing) {
+                CallService.stopShare(this)
+            }
+            roomCodeLabel.text = ""
+            remoteView.setImageBitmap(null)
+            remoteBitmap = null
+            toast("切断されました")
+        }
+        // ルームコード入力で招待コピーの有効/無効が追従するよう毎回更新する
+        updateButtons()
         status.text = NativeBridge.statusText()
         // 共有状態はサービス側が正（システムUIから止められた場合に追従する）
         shareButton.text = if (CallService.isSharing) "画面共有を止める" else "画面を共有"
@@ -246,13 +280,13 @@ class MainActivity : Activity() {
     }
 
     private fun updateButtons() {
-        createButton.isEnabled = nativeOk && !joined && !joining
+        createButton.isEnabled = nativeOk && !joined && !joining && !leaving
         copyButton.isEnabled = roomInput.text.toString().trim().isNotEmpty()
-        joinButton.isEnabled = nativeOk && !joined && !joining
-        leaveButton.isEnabled = nativeOk && joined
-        muteButton.isEnabled = nativeOk && joined
+        joinButton.isEnabled = nativeOk && !joined && !joining && !leaving
+        leaveButton.isEnabled = nativeOk && joined && !leaving
+        muteButton.isEnabled = nativeOk && joined && !leaving
         muteButton.text = if (muted) "ミュート解除" else "ミュート"
-        shareButton.isEnabled = nativeOk && joined
+        shareButton.isEnabled = nativeOk && joined && !leaving
     }
 
     private fun toast(message: String) {
@@ -319,7 +353,7 @@ class MainActivity : Activity() {
     }
 
     private fun joinRoom() {
-        if (!nativeOk || joined || joining) return
+        if (!nativeOk || joined || joining || leaving) return
         val serverUrl = serverInput.text.toString().trim()
         val roomCode = roomInput.text.toString().trim()
         val displayName = nameInput.text.toString().trim().ifEmpty { "ゲスト" }
@@ -345,8 +379,10 @@ class MainActivity : Activity() {
     }
 
     private fun onLeaveClicked() {
-        if (!joined) return
+        if (!joined || leaving) return
         joined = false
+        leaving = true
+        muted = false
         stopAudioThreads()
         if (CallService.isSharing) {
             CallService.stopShare(this)
@@ -355,7 +391,15 @@ class MainActivity : Activity() {
         remoteView.setImageBitmap(null)
         remoteBitmap = null
         updateButtons()
-        Thread { NativeBridge.leaveRoom() }.start()
+        // 退出完了まで再入室を止める（先に再入室すると、遅れて終わる
+        // 退出処理が新しい通話を切ってしまう）
+        Thread {
+            NativeBridge.leaveRoom()
+            runOnUiThread {
+                leaving = false
+                updateButtons()
+            }
+        }.start()
     }
 
     private fun onMuteClicked() {
@@ -560,15 +604,38 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refreshTailscaleLabel() {
+    private fun refreshTailscaleUi() {
         val ip = tailscaleIp()
+        tailscaleButton.visibility = if (ip != null) View.GONE else View.VISIBLE
         tailscaleLabel.text = if (ip != null) {
-            "Tailscale接続中: $ip（ポート開放不要）。" +
+            "✅ Tailscale接続済み: $ip（ポート開放不要）。" +
                 "部屋を作る友達の接続先（ws://100.x.x.x:8080/ws）とコードを入れて「部屋に入る」だけだよ"
         } else {
             "インターネット越しの友達とは、ポート開放なしのTailscaleがおすすめ。" +
-                "Playストアで入れて、友達と同じネットワーク（tailnet）に入ってね。" +
+                "下のボタンから入れて、友達と同じネットワーク（tailnet）に入ってね。" +
                 "MediaPad M5（Android 9）で動くかはストア表示で確認してね"
+        }
+    }
+
+    /** Tailscale の Playストアページを開く。ストアアプリが無ければブラウザで開く。 */
+    private fun openTailscaleInstall() {
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.tailscale.ipn"))
+            )
+        } catch (e: ActivityNotFoundException) {
+            try {
+                startActivity(
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse(
+                            "https://play.google.com/store/apps/details?id=com.tailscale.ipn"
+                        )
+                    )
+                )
+            } catch (e2: ActivityNotFoundException) {
+                toast("Playストアを開けませんでした")
+            }
         }
     }
 

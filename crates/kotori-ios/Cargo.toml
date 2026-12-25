@@ -1,0 +1,27 @@
+[package]
+name = "kotori-ios"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+description = "Kotori Call iOS/iPadOS native core (staticlib, C ABI for the SwiftUI shell in ios/)"
+
+[lib]
+name = "kotori_ios"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+kotori-protocol = { path = "../kotori-protocol" }
+kotori-core = { path = "../kotori-core" }
+kotori-client = { path = "../kotori-client" }
+# tokio 1.45+ pulls mio/libc versions that break nix 0.26 (via webrtc-util) on iOS.
+tokio = { version = ">=1.40, <1.45", features = ["rt-multi-thread", "sync", "time"] }
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

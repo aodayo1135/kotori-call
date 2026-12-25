@@ -136,6 +136,90 @@ impl DeviceTier {
     }
 }
 
+/// PCMの音量から「話しているか」を判定する軽量な発話検出器。
+///
+/// 開始しきい値より継続しきい値を低くし、静かになってから少し保持することで、
+/// 語尾や短い無音で表示がちらつかないようにする。エコーキャンセルや
+/// ノイズ抑制ではなく、参加者表示のための目印に使う。
+#[derive(Debug, Clone)]
+pub struct SpeakingDetector {
+    speaking: bool,
+    quiet_frames: u32,
+}
+
+impl Default for SpeakingDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpeakingDetector {
+    const START_RMS: f32 = 650.0;
+    const CONTINUE_RMS: f32 = 350.0;
+    /// 20msフレームなら約240ms。短い間合いで表示を消さないための保持。
+    const HOLD_QUIET_FRAMES: u32 = 12;
+
+    pub fn new() -> Self {
+        Self {
+            speaking: false,
+            quiet_frames: 0,
+        }
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.speaking
+    }
+
+    /// PCMフレームを観測し、状態が変わったときだけ新しい状態を返す。
+    pub fn observe(&mut self, pcm: &[i16]) -> Option<bool> {
+        if pcm.is_empty() {
+            return None;
+        }
+        let mean_square = pcm
+            .iter()
+            .map(|&sample| {
+                let sample = sample as f32;
+                sample * sample
+            })
+            .sum::<f32>()
+            / pcm.len() as f32;
+        let rms = mean_square.sqrt();
+
+        if !self.speaking {
+            if rms >= Self::START_RMS {
+                self.speaking = true;
+                self.quiet_frames = 0;
+                return Some(true);
+            }
+            return None;
+        }
+
+        if rms >= Self::CONTINUE_RMS {
+            self.quiet_frames = 0;
+            return None;
+        }
+
+        self.quiet_frames += 1;
+        if self.quiet_frames >= Self::HOLD_QUIET_FRAMES {
+            self.speaking = false;
+            self.quiet_frames = 0;
+            return Some(false);
+        }
+        None
+    }
+
+    /// ミュート・退出・切断時に即座に消す。変わったときだけ新しい状態を返す。
+    pub fn reset(&mut self) -> Option<bool> {
+        self.quiet_frames = 0;
+        if self.speaking {
+            self.speaking = false;
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// 実測値を見てプロファイルを上下させる適応コントローラ。
 ///
 /// 判定は意図的に単純にしてある:
@@ -146,6 +230,8 @@ impl DeviceTier {
 pub struct AdaptiveController {
     profile: ScreenShareProfile,
     ceiling: ScreenShareProfile,
+    /// 端末ティア本来の上限。ユーザーが30fps上限を解除したときの戻り先。
+    tier_ceiling: ScreenShareProfile,
     good_streak: u32,
 }
 
@@ -155,6 +241,7 @@ impl AdaptiveController {
         Self {
             profile,
             ceiling: profile,
+            tier_ceiling: profile,
             good_streak: 0,
         }
     }
@@ -164,11 +251,24 @@ impl AdaptiveController {
     }
 
     /// ユーザーが手動で上限fpsを選んだ場合（30 / 60 のみ受け付け、60で頭打ち）。
+    /// 30→60 に戻したら上限もプロファイルも元へ戻す（戻らないと一度30にすると
+    /// 再起動まで60fps共有できなくなってしまう）。
     pub fn set_user_fps_cap(&mut self, fps: u32) {
         let capped = fps.clamp(15, MAX_SCREEN_FPS);
-        if capped <= 30 && self.profile.max_fps > 30 {
-            self.profile = ScreenShareProfile::HD_30;
-            self.ceiling = ScreenShareProfile::HD_30;
+        if capped <= 30 {
+            if self.profile.max_fps > 30 {
+                self.profile = ScreenShareProfile::HD_30;
+            }
+            if self.ceiling.max_fps > 30 {
+                self.ceiling = ScreenShareProfile::HD_30;
+            }
+        } else {
+            self.ceiling = self.tier_ceiling;
+            // 30fps上限で落とされていた分だけ戻す。実測で苦しくて
+            // LOW_15 まで落ちている場合は無理に上げない（observe が戻す）。
+            if self.profile == ScreenShareProfile::HD_30 {
+                self.profile = self.tier_ceiling;
+            }
         }
     }
 
@@ -299,6 +399,63 @@ mod tests {
         assert_eq!(c.profile().max_fps, 60);
         c.set_user_fps_cap(30);
         assert_eq!(c.profile(), ScreenShareProfile::HD_30);
+    }
+
+    #[test]
+    fn user_fps_cap_30_then_60_restores_profile() {
+        // 一度30fps上限にしても、60に戻せば共有プロファイルも戻ること
+        let mut c = AdaptiveController::new(DeviceTier::Modest);
+        c.set_user_fps_cap(30);
+        assert_eq!(c.profile(), ScreenShareProfile::HD_30);
+        c.set_user_fps_cap(60);
+        assert_eq!(c.profile(), ScreenShareProfile::HD_60);
+
+        let mut strong = AdaptiveController::new(DeviceTier::Strong);
+        strong.set_user_fps_cap(30);
+        strong.set_user_fps_cap(60);
+        assert_eq!(strong.profile(), ScreenShareProfile::FULL_HD_60);
+
+        // 実測で LOW_15 まで落ちているときは上限解除でも無理に上げない
+        let mut struggling = AdaptiveController::new(DeviceTier::Modest);
+        struggling.observe(10.0, 90.0);
+        struggling.observe(10.0, 90.0);
+        assert_eq!(struggling.profile(), ScreenShareProfile::LOW_15);
+        struggling.set_user_fps_cap(30);
+        struggling.set_user_fps_cap(60);
+        assert_eq!(struggling.profile(), ScreenShareProfile::LOW_15);
+    }
+
+    #[test]
+    fn speaking_detector_ignores_quiet_noise_and_detects_voice() {
+        let mut detector = SpeakingDetector::new();
+        assert_eq!(detector.observe(&[120; 960]), None);
+        assert!(!detector.is_speaking());
+        assert_eq!(detector.observe(&[1_200; 960]), Some(true));
+        assert!(detector.is_speaking());
+        // すでに発話中なら、同じ状態を繰り返し通知しない。
+        assert_eq!(detector.observe(&[1_200; 960]), None);
+    }
+
+    #[test]
+    fn speaking_detector_holds_brief_pauses_then_turns_off() {
+        let mut detector = SpeakingDetector::new();
+        assert_eq!(detector.observe(&[1_200; 960]), Some(true));
+        // 継続しきい値以上なら発話中を維持する。
+        assert_eq!(detector.observe(&[400; 960]), None);
+        for _ in 0..11 {
+            assert_eq!(detector.observe(&[0; 960]), None);
+            assert!(detector.is_speaking());
+        }
+        assert_eq!(detector.observe(&[0; 960]), Some(false));
+        assert!(!detector.is_speaking());
+    }
+
+    #[test]
+    fn speaking_detector_reset_turns_off_immediately() {
+        let mut detector = SpeakingDetector::new();
+        assert_eq!(detector.observe(&[1_200; 960]), Some(true));
+        assert_eq!(detector.reset(), Some(false));
+        assert_eq!(detector.reset(), None);
     }
 
     #[test]

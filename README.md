@@ -6,6 +6,7 @@
 
 - **Windows 11** 対応（60fpsしか出ないPCでも無理をしない設計）
 - **Android 9** 対応（HUAWEI MediaPad M5 SHT-W09 / Kirin 960 で動くことを想定）
+- **iPad / iPhone** 対応（SwiftUI、未署名IPA。入れ方は `ios/README.md`）
 - 中身は **Rust**。Windows は `.exe`、Android は `.apk` をビルドする
 - サーバー代をかけない **P2P mesh WebRTC**（少人数の友達同士向け）
 
@@ -188,18 +189,25 @@ gradle -p android assembleDebug
 - [x] 「部屋を作る」: コード自動生成＋大きく表示＋招待文コピー（Windows/Android）。
       Windowsはシグナリングサーバー内蔵ホスト（8080）。Tailscale IPを自動検出して
       招待文をポート開放不要の接続先にする（無ければLAN内向け表示＋Tailscale案内）
+- [x] 発話検出の表示: 自分と相手の音量から判定し、話している人を
+      Windows/Android の参加者表示で 🟢🎙 表示（短い無音では消えない保持付き）
 - [x] Windows: egui UI、cpal マイク/スピーカー、scrap 画面キャプチャ、相手画面表示、参加者一覧
 - [x] Android: Kotlinシェル（権限、MediaProjection同意、前面サービス）、AudioRecord/AudioTrack、
       VirtualDisplay→ImageReader 画面取得、相手画面表示、JNI で Rust コアへ接続
 - [x] 統合テスト: 実シグナリングサーバー経由で2クライアント入室・状態通知・
       音声/画面フレーム送受信（UDP が使える環境＝CI で実行）
 - [x] GitHub Actions（Windows .exe / Android .apk / CIチェック）
+- [x] Tailscaleインストールボタン（Windows: winget→公式DL、Android/iOS: ストア。
+      接続済み検出時は「接続済み」表示に切替）
+- [x] iPad/iPhone版（SwiftUI＋RustコアC ABI、部屋作成/入室・ミュート・発話表示・
+      相手画面表示・音声配線。画面共有の送信はReplayKit拡張が別途必要で未配線）
 
 ### 未実装・未検証（正直なところ）
 
-- [ ] **実機未検証**: Windows PC と MediaPad M5 実機での通話・画面共有はまだ確認できていません
+- [ ] **実機未検証**: Windows PC / MediaPad M5 / iPad 実機での通話・画面共有はまだ確認できていません
+- [ ] iOS未署名IPAは通常のiPadにそのまま入らない（AltStore等での再署名か開発者署名が必要）
 - [ ] TURN サーバー対応（STUN のみ。NAT によってはつながらない環境があります）
-- [ ] エコーキャンセル、ノイズ抑制、発話検出の表示
+- [ ] エコーキャンセル、ノイズ抑制
 - [ ] 適応プロファイルの実測フィードバック（現在は手動fps上限＋初期プロファイル中心。
       CPU/実測fpsを見て自動で上下させる配線は未了）
 - [ ] Android のリリース署名、Windows 実行ファイルの署名

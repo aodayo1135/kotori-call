@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use kotori_core::session::{CallSession, SessionAction};
-use kotori_core::{DeviceTier, ScreenShareProfile};
+use kotori_core::{DeviceTier, ScreenShareProfile, SpeakingDetector};
 use kotori_protocol::{ClientMessage, PeerId, PeerInfo, ServerMessage, SignalPayload};
 use media::{FramePacer, H264Depacketizer, H264Encoder, OpusDecoder, OpusEncoder};
 use tokio::sync::{mpsc, oneshot};
@@ -73,6 +73,13 @@ pub enum CallEvent {
         annexb: Vec<u8>,
     },
     PeerConnected(PeerId),
+    /// 自分のマイク入力から判定した発話状態（ミュート中は常に false）。
+    SelfSpeaking(bool),
+    /// 相手から届いた音声から判定した発話状態。
+    PeerSpeaking {
+        peer_id: PeerId,
+        speaking: bool,
+    },
     Error(String),
     Disconnected,
 }
@@ -201,6 +208,7 @@ async fn run_actor(
     let mut sharing = false;
     let mut pacer = FramePacer::new(config.tier.initial_profile());
     let mut opus_enc = OpusEncoder::new().ok();
+    let mut self_speaking = SpeakingDetector::new();
     let mut pcm_buffer: Vec<i16> = Vec::new();
     let mut h264_enc: Option<H264Encoder> = None;
 
@@ -243,7 +251,12 @@ async fn run_actor(
                 match cmd {
                     Some(Command::SetMuted(m)) => {
                         muted = m;
-                        if m { pcm_buffer.clear(); }
+                        if m {
+                            pcm_buffer.clear();
+                            if let Some(speaking) = self_speaking.reset() {
+                                let _ = events.send(CallEvent::SelfSpeaking(speaking));
+                            }
+                        }
                         if let Some(msg) = session.set_muted(m) {
                             let _ = ws_tx.send(Message::Text(send(&msg).into())).await;
                         }
@@ -259,7 +272,16 @@ async fn run_actor(
                         }
                     }
                     Some(Command::AudioPcm(pcm)) => {
-                        if muted || peers.is_empty() { continue; }
+                        if muted {
+                            if let Some(speaking) = self_speaking.reset() {
+                                let _ = events.send(CallEvent::SelfSpeaking(speaking));
+                            }
+                            continue;
+                        }
+                        if let Some(speaking) = self_speaking.observe(&pcm) {
+                            let _ = events.send(CallEvent::SelfSpeaking(speaking));
+                        }
+                        if peers.is_empty() { continue; }
                         pcm_buffer.extend_from_slice(&pcm);
                         while pcm_buffer.len() >= media::OPUS_FRAME_SAMPLES {
                             let frame: Vec<i16> = pcm_buffer.drain(..media::OPUS_FRAME_SAMPLES).collect();
@@ -510,11 +532,18 @@ async fn create_peer(
             tokio::spawn(async move {
                 let mut opus_dec = OpusDecoder::new().ok();
                 let mut depacketizer = H264Depacketizer::new();
+                let mut speaking = SpeakingDetector::new();
                 while let Ok((packet, _)) = track.read_rtp().await {
                     match track.kind() {
                         RTPCodecType::Audio => {
                             if let Some(dec) = opus_dec.as_mut() {
                                 if let Ok(pcm) = dec.decode(&packet.payload) {
+                                    if let Some(is_speaking) = speaking.observe(&pcm) {
+                                        let _ = events.send(CallEvent::PeerSpeaking {
+                                            peer_id: from.clone(),
+                                            speaking: is_speaking,
+                                        });
+                                    }
                                     let _ = events.send(CallEvent::RemoteAudio {
                                         from: from.clone(),
                                         pcm,
@@ -536,6 +565,12 @@ async fn create_peer(
                         }
                         _ => {}
                     }
+                }
+                if speaking.reset().is_some() {
+                    let _ = events.send(CallEvent::PeerSpeaking {
+                        peer_id: from,
+                        speaking: false,
+                    });
                 }
             });
         })

@@ -7,18 +7,23 @@
 mod audio;
 mod screen;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui;
 use kotori_client::{CallConfig, CallEvent};
 use kotori_core::{
-    pick_invite_ipv4, AdaptiveController, DeviceTier, InviteKind, ScreenShareProfile,
+    is_tailscale_ipv4, pick_invite_ipv4, AdaptiveController, DeviceTier, InviteKind,
+    ScreenShareProfile,
 };
 use kotori_protocol::{PeerInfo, RoomCode};
 
 /// 内蔵シグナリングサーバーのポート（「部屋を作る」用）。
 const HOST_PORT: u16 = 8080;
+/// winget が使えない／失敗した時の公式ダウンロードページ。
+const TAILSCALE_DOWNLOAD_URL: &str = "https://tailscale.com/download";
+/// Tailscale IP の再検出間隔（インストール・ログイン後に自動で気づくため）。
+const TAILSCALE_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 // Kotori 本体（軽くて、静かな、みんなの巣）に寄せた配色:
 // 温かい生成り色の背景、墨色の文字、葉っぱの緑のアクセント、巣の茶色。
@@ -153,11 +158,14 @@ enum UiEvent {
     PeerJoined(PeerInfo),
     PeerLeft(String),
     PeerState(PeerInfo),
+    SelfSpeaking(bool),
+    PeerSpeaking(String, bool),
     RemoteVideo(u32, u32, Vec<u8>),
     Status(String),
     /// 友達に伝える接続先（ws://<このPCのIP>:8080/ws）と、その種類。
     InviteUrl(String, InviteKind),
-    Disconnected,
+    /// 切断。入室失敗などの理由があれば表示する（無ければ「切断しました」）。
+    Disconnected(Option<String>),
 }
 
 struct KotoriApp {
@@ -165,16 +173,28 @@ struct KotoriApp {
     room_code: String,
     display_name: String,
     joined: bool,
+    /// 入室処理中（連打で二重入室・幽霊参加者を作らないようボタンを止める）。
+    connecting: bool,
     /// 自分が部屋を作った（内蔵サーバーでホスト中）か。
     hosting: bool,
     invite_url: Option<String>,
     invite_kind: Option<InviteKind>,
+    /// 検出済みの Tailscale IP（100.64.0.0/10）。無ければインストールボタンを出す。
+    tailscale_ip: Option<std::net::Ipv4Addr>,
+    tailscale_checked_at: Option<std::time::Instant>,
+    /// winget インストーラー実行中（連打で二重に開かない）。
+    tailscale_installing: bool,
+    tailscale_status: Option<String>,
+    tailscale_install_tx: Sender<String>,
+    tailscale_install_rx: Receiver<String>,
     muted: bool,
     sharing: bool,
     fps_cap: u32,
     controller: AdaptiveController,
     status: String,
     peers: BTreeMap<String, PeerInfo>,
+    self_speaking: bool,
+    speaking_peers: HashSet<String>,
     cmd_tx: Sender<UiCommand>,
     event_rx: Receiver<UiEvent>,
     #[allow(dead_code)] // audio feature 有効時に使う
@@ -190,6 +210,7 @@ impl Default for KotoriApp {
     fn default() -> Self {
         let (cmd_tx, cmd_rx) = channel::<UiCommand>();
         let (event_tx, event_rx) = channel::<UiEvent>();
+        let (tailscale_install_tx, tailscale_install_rx) = channel::<String>();
         let playback = audio::new_playback_buffer();
         spawn_call_thread(cmd_rx, event_tx, playback.clone());
         Self {
@@ -197,15 +218,24 @@ impl Default for KotoriApp {
             room_code: String::new(),
             display_name: String::new(),
             joined: false,
+            connecting: false,
             hosting: false,
             invite_url: None,
             invite_kind: None,
+            tailscale_ip: tailscale_ip(),
+            tailscale_checked_at: Some(std::time::Instant::now()),
+            tailscale_installing: false,
+            tailscale_status: None,
+            tailscale_install_tx,
+            tailscale_install_rx,
             muted: false,
             sharing: false,
             fps_cap: 60,
             controller: AdaptiveController::new(DeviceTier::Modest),
             status: "未接続".into(),
             peers: BTreeMap::new(),
+            self_speaking: false,
+            speaking_peers: HashSet::new(),
             cmd_tx,
             event_rx,
             playback,
@@ -240,6 +270,77 @@ fn invite_ip() -> Option<(std::net::Ipv4Addr, InviteKind)> {
         std::net::IpAddr::V4(ip) => pick_invite_ipv4([ip]),
         std::net::IpAddr::V6(_) => None,
     }
+}
+
+/// Tailscale IP（100.64.0.0/10）が付いていれば返す。無ければ None
+/// （未インストールか、インストール済みでも未ログイン／未接続）。
+fn tailscale_ip() -> Option<std::net::Ipv4Addr> {
+    let ifaces = if_addrs::get_if_addrs().ok()?;
+    ifaces.into_iter().find_map(|iface| match iface.ip() {
+        std::net::IpAddr::V4(ip) if is_tailscale_ipv4(ip) => Some(ip),
+        _ => None,
+    })
+}
+
+/// URL を既定ブラウザで開く。
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut command = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    command.spawn().map(|_| ())
+}
+
+/// winget で Tailscale のインストーラーを別ウィンドウで開き、終わるまで待つ。
+/// 無言インストールはしない（インストーラー画面で本人が進める）。
+fn run_winget_install() -> std::io::Result<std::process::ExitStatus> {
+    let mut command = std::process::Command::new("winget");
+    command.args(["install", "Tailscale.Tailscale"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_CONSOLE: winget の進捗・同意画面が見える別ウィンドウで開く
+        command.creation_flags(0x0000_0010);
+    }
+    command.spawn()?.wait()
+}
+
+/// インストールを別スレッドで試し、結果メッセージを UI へ返す。
+/// winget が無い／失敗したら公式ダウンロードページをブラウザで開く。
+fn spawn_tailscale_install(result_tx: Sender<String>) {
+    std::thread::spawn(move || {
+        let message = match run_winget_install() {
+            Ok(status) if status.success() => {
+                "インストールが終わったよ。Tailscaleを開いてログインして、\
+                 友達と同じtailnetに入ってね（接続できたら自動で表示が変わります）"
+                    .to_string()
+            }
+            _ => match open_in_browser(TAILSCALE_DOWNLOAD_URL) {
+                Ok(()) => "wingetで入れられなかったので、公式ダウンロードページを開きました。\
+                           入れたあとTailscaleを開いてログインしてね"
+                    .to_string(),
+                Err(_) => format!(
+                    "wingetでもブラウザでも開けませんでした。{TAILSCALE_DOWNLOAD_URL} \
+                     から入れて、ログインしてね"
+                ),
+            },
+        };
+        let _ = result_tx.send(message);
+    });
 }
 
 /// 通話スレッド: tokio ランタイムで kotori-client を回す。
@@ -281,8 +382,7 @@ fn spawn_call_thread(
                                         handle = Some(h);
                                     }
                                     Err(e) => {
-                                        let _ = event_tx.send(UiEvent::Status(e));
-                                        let _ = event_tx.send(UiEvent::Disconnected);
+                                        let _ = event_tx.send(UiEvent::Disconnected(Some(e)));
                                     }
                                 }
                             }
@@ -294,10 +394,11 @@ fn spawn_call_thread(
                                             // 既に起動済み（前回の自分など）。そのまま再利用する
                                         }
                                         Err(e) => {
-                                            let _ = event_tx.send(UiEvent::Status(format!(
-                                                "内蔵サーバーを起動できませんでした: {e}"
+                                            let _ = event_tx.send(UiEvent::Disconnected(Some(
+                                                format!(
+                                                    "内蔵サーバーを起動できませんでした: {e}"
+                                                ),
                                             )));
-                                            let _ = event_tx.send(UiEvent::Disconnected);
                                             continue;
                                         }
                                     }
@@ -317,14 +418,13 @@ fn spawn_call_thread(
                                         handle = Some(h);
                                     }
                                     Err(e) => {
-                                        let _ = event_tx.send(UiEvent::Status(e));
-                                        let _ = event_tx.send(UiEvent::Disconnected);
+                                        let _ = event_tx.send(UiEvent::Disconnected(Some(e)));
                                     }
                                 }
                             }
                             Some(UiCommand::Leave) => {
                                 if let Some(h) = handle.take() { h.leave(); }
-                                let _ = event_tx.send(UiEvent::Disconnected);
+                                let _ = event_tx.send(UiEvent::Disconnected(None));
                             }
                             Some(UiCommand::SetMuted(m)) => {
                                 if let Some(h) = &handle { h.set_muted(m); }
@@ -359,6 +459,12 @@ fn spawn_call_thread(
                             Some(CallEvent::PeerState(peer)) => {
                                 let _ = event_tx.send(UiEvent::PeerState(peer));
                             }
+                            Some(CallEvent::SelfSpeaking(speaking)) => {
+                                let _ = event_tx.send(UiEvent::SelfSpeaking(speaking));
+                            }
+                            Some(CallEvent::PeerSpeaking { peer_id, speaking }) => {
+                                let _ = event_tx.send(UiEvent::PeerSpeaking(peer_id, speaking));
+                            }
                             Some(CallEvent::RemoteAudio { pcm, .. }) => {
                                 audio::push_playback(&playback, &pcm);
                             }
@@ -377,10 +483,15 @@ fn spawn_call_thread(
                             }
                             Some(CallEvent::Disconnected) => {
                                 handle = None;
-                                let _ = event_tx.send(UiEvent::Disconnected);
+                                let _ = event_tx.send(UiEvent::Disconnected(None));
                             }
                             Some(CallEvent::Joined { .. }) => {}
-                            None => { handle = None; }
+                            None => {
+                                // イベントが尽きたら UI を入室中のまま固まらせない
+                                if handle.take().is_some() {
+                                    let _ = event_tx.send(UiEvent::Disconnected(None));
+                                }
+                            }
                         }
                     }
                 }
@@ -395,6 +506,16 @@ impl KotoriApp {
             match event {
                 UiEvent::Joined(peers) => {
                     self.joined = true;
+                    self.connecting = false;
+                    // 入室前にミュートしていた／前回ミュートで退出した場合は
+                    // 新しいセッション（既定はミュート解除）へ状態を合わせる。
+                    // 合わせないと UI はミュート表示なのに声が相手へ届く。
+                    // マイク開始より先に送って順序を保証する。
+                    if self.muted {
+                        let _ = self.cmd_tx.send(UiCommand::SetMuted(true));
+                    }
+                    self.self_speaking = false;
+                    self.speaking_peers.clear();
                     self.peers = peers.into_iter().map(|p| (p.peer_id.clone(), p)).collect();
                     self.status = format!("部屋 {} に入室しました", self.room_code);
                     self.start_audio();
@@ -404,12 +525,26 @@ impl KotoriApp {
                     self.peers.insert(peer.peer_id.clone(), peer);
                 }
                 UiEvent::PeerLeft(id) => {
+                    self.speaking_peers.remove(&id);
                     if let Some(peer) = self.peers.remove(&id) {
                         self.status = format!("{} が退出しました", peer.display_name);
                     }
                 }
                 UiEvent::PeerState(peer) => {
+                    if peer.muted {
+                        self.speaking_peers.remove(&peer.peer_id);
+                    }
                     self.peers.insert(peer.peer_id.clone(), peer);
+                }
+                UiEvent::SelfSpeaking(speaking) => {
+                    self.self_speaking = speaking && !self.muted;
+                }
+                UiEvent::PeerSpeaking(id, speaking) => {
+                    if speaking {
+                        self.speaking_peers.insert(id);
+                    } else {
+                        self.speaking_peers.remove(&id);
+                    }
                 }
                 UiEvent::RemoteVideo(w, h, rgba) => {
                     self.remote_frame = Some((w, h, rgba));
@@ -419,15 +554,21 @@ impl KotoriApp {
                     self.invite_url = Some(url);
                     self.invite_kind = Some(kind);
                 }
-                UiEvent::Disconnected => {
+                UiEvent::Disconnected(reason) => {
                     self.joined = false;
+                    self.connecting = false;
                     self.hosting = false;
                     self.invite_url = None;
                     self.invite_kind = None;
                     self.sharing = false;
                     self.screen_capture = None;
                     self.peers.clear();
-                    self.status = "切断しました".into();
+                    self.self_speaking = false;
+                    self.speaking_peers.clear();
+                    // 退出後に前の相手の画面を残さない
+                    self.remote_frame = None;
+                    self.remote_texture = None;
+                    self.status = reason.unwrap_or_else(|| "切断しました".into());
                 }
             }
             ctx.request_repaint();
@@ -445,6 +586,41 @@ impl KotoriApp {
                 }
             }
         }
+    }
+
+    /// Tailscale の接続状態を定期的に再検出し、インストール結果を取り込む。
+    fn refresh_tailscale(&mut self) {
+        while let Ok(message) = self.tailscale_install_rx.try_recv() {
+            self.tailscale_installing = false;
+            self.tailscale_status = Some(message);
+            self.tailscale_checked_at = None; // すぐに再検出する
+        }
+        let due = self
+            .tailscale_checked_at
+            .map(|at| at.elapsed() >= TAILSCALE_RECHECK_INTERVAL)
+            .unwrap_or(true);
+        if due {
+            let was_connected = self.tailscale_ip.is_some();
+            self.tailscale_ip = tailscale_ip();
+            self.tailscale_checked_at = Some(std::time::Instant::now());
+            if self.tailscale_ip.is_some() && !was_connected {
+                self.tailscale_installing = false;
+                self.tailscale_status = None;
+            }
+        }
+    }
+
+    fn start_tailscale_install(&mut self) {
+        if self.tailscale_installing || self.tailscale_ip.is_some() {
+            return;
+        }
+        self.tailscale_installing = true;
+        self.tailscale_status = Some(
+            "Tailscaleのインストーラーを開いています。無言では入らないので、\
+             開いた画面で進めてね。終わったらログインしてね"
+                .into(),
+        );
+        spawn_tailscale_install(self.tailscale_install_tx.clone());
     }
 
     fn start_audio(&mut self) {
@@ -466,6 +642,20 @@ impl KotoriApp {
                 Ok(io) => self.audio_io = Some(io),
                 Err(e) => self.status = e,
             }
+        }
+    }
+
+    /// 画面共有のfps上限（30/60）を切り替える。共有中ならキャプチャと
+    /// クライアント側プロファイルの両方へ即反映する（60へ戻す場合も同じ）。
+    fn set_fps_cap(&mut self, fps: u32) {
+        self.fps_cap = fps;
+        self.controller.set_user_fps_cap(fps);
+        let profile = self.controller.profile();
+        if let Some(capture) = &self.screen_capture {
+            capture.set_fps(profile.max_fps);
+        }
+        if self.sharing {
+            let _ = self.cmd_tx.send(UiCommand::SetSharing(true, profile));
         }
     }
 
@@ -515,6 +705,55 @@ impl eframe::App for KotoriApp {
             );
             ui.separator();
 
+            // Tailscale: 未接続なら目立つインストールボタン、接続済みなら表示だけ
+            self.refresh_tailscale();
+            match self.tailscale_ip {
+                Some(ip) => {
+                    ui.label(
+                        egui::RichText::new(format!("✅ Tailscale接続済み（{ip}）"))
+                            .color(LEAF)
+                            .strong(),
+                    );
+                    ui.small("ポート開放なしで、インターネット越しの友達とつながれるよ");
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(
+                            "インターネット越しの友達と話すにはTailscaleがおすすめ（ポート開放不要）",
+                        )
+                        .strong(),
+                    );
+                    let install_label = if self.tailscale_installing {
+                        "Tailscaleをインストール中…（開いた画面で進めてね）"
+                    } else {
+                        "⬇ Tailscaleをインストール"
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.tailscale_installing,
+                            egui::Button::new(
+                                egui::RichText::new(install_label)
+                                    .size(18.0)
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(LEAF)
+                            .min_size(egui::vec2(ui.available_width(), 44.0)),
+                        )
+                        .clicked()
+                    {
+                        self.start_tailscale_install();
+                    }
+                    ui.small(
+                        "無言では入らないよ。開いたインストーラー画面で進めて、終わったらログインして友達と同じtailnetに入ってね",
+                    );
+                }
+            }
+            if let Some(status) = &self.tailscale_status {
+                ui.small(egui::RichText::new(status).color(NEST));
+            }
+            ui.separator();
+
             ui.label("シグナリングサーバー");
             ui.text_edit_singleline(&mut self.server_url);
             ui.label("ルームコード（友達と共有）");
@@ -525,7 +764,7 @@ impl eframe::App for KotoriApp {
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
-                        !self.joined,
+                        !self.joined && !self.connecting,
                         egui::Button::new(egui::RichText::new("🐦 部屋を作る").size(18.0)),
                     )
                     .clicked()
@@ -533,6 +772,7 @@ impl eframe::App for KotoriApp {
                     // コードを自動生成して、内蔵サーバーでそのまま入室する
                     self.room_code = RoomCode::generate().as_str().to_string();
                     self.hosting = true;
+                    self.connecting = true;
                     self.status = "部屋を作っています…".into();
                     let _ = self.cmd_tx.send(UiCommand::CreateRoom {
                         room_code: self.room_code.clone(),
@@ -540,10 +780,14 @@ impl eframe::App for KotoriApp {
                     });
                 }
                 if ui
-                    .add_enabled(!self.joined, egui::Button::new("部屋に入る"))
+                    .add_enabled(
+                        !self.joined && !self.connecting,
+                        egui::Button::new("部屋に入る"),
+                    )
                     .clicked()
                 {
                     self.status = "接続中…".into();
+                    self.connecting = true;
                     let _ = self.cmd_tx.send(UiCommand::Join {
                         server_url: self.server_url.clone(),
                         room_code: self.room_code.clone(),
@@ -585,19 +829,21 @@ impl eframe::App for KotoriApp {
                             self.status = "招待文をコピーしました".into();
                         }
                     }
-                    match self.invite_kind {
-                        Some(InviteKind::Tailscale) => {
+                    match (self.invite_kind, self.tailscale_ip) {
+                        (Some(InviteKind::Tailscale), _) => {
                             ui.small(
                                 "Tailscale経由なのでポート開放は不要です。同じtailnetの友達は、招待文の接続先とコードでそのまま入れます。",
                             );
                         }
+                        // 部屋を作った後にTailscaleへつないだ場合、この部屋の接続先はLAN用のまま
+                        (_, Some(_)) => {
+                            ui.small(
+                                "Tailscale接続済みだけど、この部屋の接続先はLAN用です。退出して部屋を作り直すと、Tailscale経由の接続先になります。",
+                            );
+                        }
                         _ => {
                             ui.small(
-                                "同じWi-Fi/LAN内の友達は上の接続先でそのまま入れます。インターネット越しの友達とは、ポート開放なしでつながれるTailscaleがおすすめです（全員が入れて同じtailnetに入るだけ）。",
-                            );
-                            ui.hyperlink_to(
-                                "Tailscaleを入手（無料）",
-                                "https://tailscale.com/download",
+                                "同じWi-Fi/LAN内の友達は上の接続先でそのまま入れます。インターネット越しの友達とは、ポート開放なしでつながれるTailscaleがおすすめです（全員が入れて同じtailnetに入るだけ。上のボタンから入れられます）。",
                             );
                         }
                     }
@@ -616,6 +862,9 @@ impl eframe::App for KotoriApp {
                 };
                 if ui.button(mute_label).clicked() {
                     self.muted = !self.muted;
+                    if self.muted {
+                        self.self_speaking = false;
+                    }
                     let _ = self.cmd_tx.send(UiCommand::SetMuted(self.muted));
                 }
                 let share_label = if self.sharing {
@@ -634,20 +883,10 @@ impl eframe::App for KotoriApp {
             ui.horizontal(|ui| {
                 ui.label("画面共有の上限:");
                 if ui.selectable_label(self.fps_cap == 30, "30fps").clicked() {
-                    self.fps_cap = 30;
-                    self.controller.set_user_fps_cap(30);
-                    if let Some(capture) = &self.screen_capture {
-                        capture.set_fps(30);
-                    }
-                    if self.sharing {
-                        let _ = self
-                            .cmd_tx
-                            .send(UiCommand::SetSharing(true, self.controller.profile()));
-                    }
+                    self.set_fps_cap(30);
                 }
                 if ui.selectable_label(self.fps_cap == 60, "60fps").clicked() {
-                    self.fps_cap = 60;
-                    self.controller.set_user_fps_cap(60);
+                    self.set_fps_cap(60);
                 }
             });
             let p = self.controller.profile();
@@ -661,18 +900,47 @@ impl eframe::App for KotoriApp {
 
             ui.separator();
             ui.label("参加者");
+            if self.joined {
+                let mut label = if self.display_name.is_empty() {
+                    "自分".to_string()
+                } else {
+                    format!("{}（自分）", self.display_name)
+                };
+                if self.self_speaking && !self.muted {
+                    label = format!("🟢 {label} 🎙 話してます");
+                }
+                if self.muted {
+                    label.push_str(" 🔇");
+                }
+                if self.sharing {
+                    label.push_str(" 🖥 画面共有中");
+                }
+                if self.self_speaking && !self.muted {
+                    ui.label(egui::RichText::new(label).color(LEAF).strong());
+                } else {
+                    ui.label(label);
+                }
+            }
             if self.peers.is_empty() {
                 ui.small("（まだ誰もいません）");
             }
             for peer in self.peers.values() {
+                let speaking = self.speaking_peers.contains(&peer.peer_id) && !peer.muted;
                 let mut label = peer.display_name.clone();
+                if speaking {
+                    label = format!("🟢 {label} 🎙 話してます");
+                }
                 if peer.muted {
                     label.push_str(" 🔇");
                 }
                 if peer.sharing {
                     label.push_str(" 🖥 画面共有中");
                 }
-                ui.label(label);
+                if speaking {
+                    ui.label(egui::RichText::new(label).color(LEAF).strong());
+                } else {
+                    ui.label(label);
+                }
             }
 
             if let Some(texture) = &self.remote_texture {

@@ -1,0 +1,31 @@
+name: Build iOS (.ipa, unsigned)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable) + iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build unsigned .ipa (script)
+        run: bash ios/build-ipa.sh
+
+      - name: Upload .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotori-call-ios-unsigned-ipa
+          path: ios/build/KotoriCall-unsigned.ipa
+          if-no-files-found: error
