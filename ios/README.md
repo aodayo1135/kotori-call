@@ -51,9 +51,10 @@ bash ios/build-ipa.sh
 2. `xcodebuild archive`（`CODE_SIGNING_ALLOWED=NO`）で `KotoriCall.app` を作る
 3. `Payload/KotoriCall.app` を zip して未署名IPAにする
 
-GitHub Actions 用に `workflows/build-ios.yml`（macos ランナー）があり、
+GitHub Actions 用に `.github/workflows/build-ios.yml`（macos-latest ランナー）があり、
 Artifact `kotori-call-ios-unsigned-ipa` としてアップロードする。
-（`.github/workflows/` への配置は別途）
+macOS arm64 ランナーは混雑時に待ちが長く、まれに Runner を取得できず
+失敗することがある。その場合はコードの問題ではないので、再実行する。
 
 Xcode で直接開く場合は、先に手順1の Rust staticlib をビルドしておくこと
 （`LIBRARY_SEARCH_PATHS` が `target/aarch64-apple-ios/release` を見る）。
@@ -102,4 +103,4 @@ Xcode で直接開く場合は、先に手順1の Rust staticlib をビルドし
 | `ios/KotoriCall.xcodeproj` | Xcode プロジェクト（手書き最小構成） |
 | `ios/build-ipa.sh` | 未署名IPAビルドスクリプト（macOS） |
 | `crates/kotori-ios/` | Rust staticlib（C ABI、Android の JNI 版と対） |
-| `workflows/build-ios.yml` | GitHub Actions（macos、未署名IPA Artifact） |
+| `.github/workflows/build-ios.yml` | GitHub Actions（macos-latest、未署名IPA Artifact） |
