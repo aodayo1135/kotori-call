@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kotori Call — ブラウザ版</title>
+<style>
+  :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:"Hiragino Maru Gothic ProN","Yu Gothic UI","Meiryo",sans-serif;line-height:1.6}
+  main{max-width:760px;margin:0 auto;padding:24px 16px 64px}
+  h1{font-size:28px;margin:8px 0 2px}
+  .tag{color:var(--brown);margin:0 0 20px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;margin:14px 0}
+  label{display:block;font-size:14px;color:var(--brown);margin:10px 0 4px}
+  input,textarea{width:100%;padding:12px;border:1px solid var(--line);border-radius:10px;font-size:16px;background:#fff;color:var(--ink)}
+  button{border:0;border-radius:999px;padding:12px 20px;font-size:16px;cursor:pointer;background:#EFE8D8;color:var(--ink)}
+  button.primary{background:var(--green);color:#fff;font-weight:700;width:100%;padding:16px;font-size:18px}
+  button.primary:hover{background:var(--green-d)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+  .row button{flex:1;min-width:140px}
+  #status{font-size:15px}
+  #notice{color:var(--red);white-space:pre-wrap}
+  .code{font-size:clamp(18px,5vw,30px);font-weight:700;letter-spacing:2px;word-break:break-all;text-align:center}
+  .meter{height:10px;background:#EFE8D8;border-radius:999px;overflow:hidden;margin-top:6px}
+  .meter>div{height:100%;width:0;background:var(--green);transition:width .08s}
+  ul#peers{list-style:none;padding:0;margin:8px 0}
+  ul#peers li{padding:8px 12px;border:1px solid var(--line);border-radius:10px;margin:6px 0;background:#fff}
+  li.speaking{outline:2px solid var(--green)}
+  .videos{display:grid;grid-template-columns:1fr;gap:12px}
+  figure{margin:0}
+  video{width:100%;background:#222;border-radius:12px;aspect-ratio:16/9;object-fit:contain}
+  figcaption{font-size:14px;color:var(--brown)}
+  .small{font-size:13px;color:var(--brown)}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<main>
+  <h1>🐦 Kotori Call</h1>
+  <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
+
+  <section class="card" id="lobby">
+    <p>ここは、あなたの巣。友達と軽く話そう。ログインもインストールもいらないよ。</p>
+    <label for="name">表示名</label>
+    <input id="name" maxlength="32" placeholder="あお" autocomplete="nickname">
+    <div class="row"><button class="primary" id="create">🐦 部屋を作る</button></div>
+    <label for="invite">招待文をもらった人はここに貼ってね</label>
+    <textarea id="invite" rows="3" placeholder="Kotori Callで話そう🐦 サーバー: mqtts://… ルームコード: …"></textarea>
+    <div class="row"><button id="join">部屋に入る</button></div>
+    <p class="small">招待文が鍵だよ。友達以外に渡さないでね。</p>
+  </section>
+
+  <section class="card hidden" id="room">
+    <p id="status">接続中…</p>
+    <p class="code" id="roomCode"></p>
+    <div class="row">
+      <button id="copyInvite">招待文をコピー</button>
+      <button id="copyLink">招待リンクをコピー</button>
+    </div>
+    <label>マイク</label>
+    <div class="meter"><div id="micMeter"></div></div>
+    <p class="small" id="micState"></p>
+    <div class="row">
+      <button id="mute">🔇 ミュート</button>
+      <button id="share">🖥 画面を共有</button>
+      <button id="leave">退出</button>
+    </div>
+    <p class="small" id="shareNote"></p>
+    <h2>参加者</h2>
+    <ul id="peers"></ul>
+    <div class="videos" id="videos"></div>
+  </section>
+
+  <p id="notice" role="alert"></p>
+  <p class="small">音声・画面は端末同士で直接つながるよ（つながらない時だけ中継）。接続情報だけ公開ブローカーを通るので、招待文は友達だけに渡してね。</p>
+</main>
+
+<script>
+"use strict";
+const PUBLIC_URL = "mqtts://broker.emqx.io:8084/mqtt";
+const MAX_PEERS = 8;
+const $ = id => document.getElementById(id);
+const notice = msg => { $("notice").textContent = msg || ""; };
+
+// ---------- 招待文 ----------
+function normalizeText(t){return t.replace(/[\u200b-\u200d\u2060\ufeff\u00ad]/g,"").replace(/\u3000/g," ")
+  .replace(/[\uff01-\uff5e]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xfee0));}
+function parseInvite(text){
+  text = normalizeText(text||"");
+  const m = text.match(/(mqtts?|wss?):\/\/[^\s、。）)】」"'<>]+/i);
+  const server = m ? m[0].replace(/[.;:!?]+$/,"") : PUBLIC_URL;
+  const rest = m ? text.replace(m[0]," ") : text;
+  const label = rest.match(/(?:ルームコード|コード|code)\s*[:：]?\s*([A-Za-z0-9\- ]{4,60})/i);
+  const candidates = [];
+  if(label) candidates.push(label[1]);
+  candidates.push(rest);
+  for(const cand of candidates){
+    const tokens = cand.split(/[^A-Za-z0-9-]+/).filter(Boolean)
+      .map(t=>t.replace(/-/g,"").toUpperCase())
+      .filter(t=>!["KOTORI","CALL","SERVER","ROOM","CODE","JOIN","INVITE"].includes(t));
+    const exact = tokens.find(t=>t.length===20);
+    if(exact) return {server, code:exact};
+    // 空白で割れた20文字コード
+    for(let i=0;i<tokens.length;i++){let j="";for(let k=i;k<tokens.length;k++){j+=tokens[k];
+      if(j.length===20&&k>i) return {server,code:j}; if(j.length>20)break;}}
+    const long = tokens.find(t=>t.length>=12&&/\d/.test(t));
+    if(long) return {server, code:long};
+    const any = tokens.find(t=>t.length>=4&&t.length<=32&&(/\d/.test(t)||t===t.toUpperCase()));
+    if(any && label) return {server, code:any};
+  }
+  return null;
+}
+function generateCode(){
+  const A="ABCDEFGHJKLMNPQRSTUVWXYZ23456789", b=new Uint8Array(20);
+  crypto.getRandomValues(b);
+  return [...b].map(x=>A[x&31]).join("");
+}
+function randomPeerId(){
+  const b=new Uint8Array(8); crypto.getRandomValues(b);
+  return "p-"+[...b].map(x=>x.toString(16).padStart(2,"0")).join("");
+}
+
+// ---------- MQTT over WebSocket（最小実装、ネイティブ版と同形式） ----------
+const enc = new TextEncoder(), dec = new TextDecoder();
+function remainingLength(len){const out=[];do{let b=len%128;len=Math.floor(len/128);if(len>0)b|=0x80;out.push(b);}while(len>0);return out;}
+function mqttString(s){const b=enc.encode(s);return [b.length>>8,b.length&255,...b];}
+function mqttPacket(header,body){return new Uint8Array([header,...remainingLength(body.length),...body]);}
+
+class MqttSignaling{
+  constructor(serverUrl, room, displayName, handlers){
+    this.room=room; this.displayName=displayName; this.h=handlers;
+    this.myId=randomPeerId();
+    this.base=`kotori-call/v1/${room}`;
+    this.presenceTopic=`${this.base}/presence/${this.myId}`;
+    this.me={peer_id:this.myId,display_name:displayName,muted:false,sharing:false};
+    this.joinedAtMs=0; this.peers=new Map(); this.pending=[];
+    this.seen=new Set(); this.buf=new Uint8Array(0);
+    this.packetId=1; this.connacked=false; this.claimed=false; this.joined=false;
+    this.lastRx=Date.now(); this.closed=false; this.timers=[];
+    const wsUrl=serverUrl.replace(/^mqtts:/,"wss:").replace(/^mqtt:/,"ws:");
+    this.ws=new WebSocket(wsUrl,"mqtt");
+    this.ws.binaryType="arraybuffer";
+    this.ws.onopen=()=>this.send(mqttPacket(0x10,[
+      ...mqttString("MQTT"),4,0x02|0x04|0x08|0x20,0,45,
+      ...mqttString("kotori-"+this.myId),
+      ...mqttString(this.presenceTopic),...mqttString("")]));
+    this.ws.onmessage=ev=>this.onData(new Uint8Array(ev.data));
+    this.ws.onclose=()=>this.finish();
+    this.ws.onerror=()=>{};
+    this.connackTimer=setTimeout(()=>{if(!this.connacked){this.h.onError("公開ブローカーから応答がありません");this.close();}},15000);
+    this.timers.push(setInterval(()=>this.tick(),1000));
+    this.timers.push(setInterval(()=>{if(this.claimed)this.publishPresence();this.pruneStale();},3000));
+    this.timers.push(setInterval(()=>{if(this.connacked)this.send(mqttPacket(0xC0,[]));},15000));
+  }
+  nextId(){this.packetId=this.packetId%65535+1;return this.packetId;}
+  send(bytes){if(this.ws.readyState===WebSocket.OPEN)this.ws.send(bytes);}
+  publish(topic,payload,retain){
+    const id=this.nextId();
+    this.send(mqttPacket(0x32|(retain?1:0),[...mqttString(topic),id>>8,id&255,...payload]));
+  }
+  publishPresence(){
+    const payload=enc.encode(JSON.stringify({peer:this.me,ts:Math.floor(Date.now()/1000),joined_at_ms:this.joinedAtMs}));
+    this.publish(this.presenceTopic,payload,true);
+  }
+  onData(data){
+    this.lastRx=Date.now();
+    const merged=new Uint8Array(this.buf.length+data.length);
+    merged.set(this.buf); merged.set(data,this.buf.length); this.buf=merged;
+    if(this.buf.length>1024*1024){this.close();return;}
+    for(;;){
+      const pkt=this.parsePacket(); if(!pkt)break;
+      this.handle(pkt);
+    }
+  }
+  parsePacket(){
+    const buf=this.buf; if(buf.length<2)return null;
+    let remaining=0,mult=1,idx=1;
+    for(;;){
+      if(idx>=buf.length||idx>4)return null;
+      const b=buf[idx]; remaining+=(b&0x7f)*mult; mult*=128; idx++;
+      if(!(b&0x80))break;
+    }
+    if(buf.length<idx+remaining)return null;
+    const header=buf[0], body=buf.slice(idx,idx+remaining);
+    this.buf=buf.slice(idx+remaining);
+    return {header,body};
+  }
+  handle({header,body}){
+    const type=header>>4;
+    if(type===2){ // CONNACK
+      const code=body[1]??0xff;
+      if(code!==0){this.h.onError(`公開ブローカーに接続を拒否されました (code ${code})`);this.close();return;}
+      if(this.connacked)return;
+      this.connacked=true; clearTimeout(this.connackTimer);
+      const topics=[`${this.base}/presence/+`,`${this.base}/signal/${this.myId}/+`];
+      const subBody=[0,0]; const id=this.nextId(); subBody[0]=id>>8; subBody[1]=id&255;
+      for(const t of topics)subBody.push(...mqttString(t),1);
+      this.send(mqttPacket(0x82,subBody));
+      this.collectDeadline=Date.now()+1200;
+      return;
+    }
+    if(type!==3)return;
+    if(body.length<2)return;
+    const topicLen=(body[0]<<8)|body[1];
+    if(body.length<2+topicLen)return;
+    const topic=dec.decode(body.slice(2,2+topicLen));
+    const qos=(header>>1)&3; let off=2+topicLen, packetId=null;
+    if(qos>0){packetId=(body[off]<<8)|body[off+1];off+=2;}
+    const payload=body.slice(off), retain=!!(header&1);
+    if(packetId!==null){
+      this.send(mqttPacket(0x40,[packetId>>8,packetId&255]));
+      const key=packetId+"|"+topic;
+      if(this.seen.has(key))return;
+      this.seen.add(key); if(this.seen.size>1024)this.seen.delete(this.seen.values().next().value);
+    }
+    if(payload.length>256*1024)return;
+    if(topic.startsWith(`${this.base}/presence/`)){
+      this.onPresence(topic.slice(this.base.length+10),payload,retain);
+    }else if(topic.startsWith(`${this.base}/signal/`)){
+      this.onSignal(topic,payload);
+    }
+  }
+  validId(id){return /^[A-Za-z0-9_-]{3,64}$/.test(id);}
+  onPresence(peerId,payload,retain){
+    if(peerId===this.myId||!this.validId(peerId))return;
+    if(payload.length===0){
+      if(this.peers.delete(peerId)&&this.joined)this.h.onPeerLeft(peerId);
+      this.pending=this.pending.filter(p=>p.from!==peerId);
+      return;
+    }
+    let p; try{p=JSON.parse(dec.decode(payload));}catch{return;}
+    // 送信者ID検証: トピックとペイロードの一致
+    if(!p.peer||p.peer.peer_id!==peerId)return;
+    const now=Math.floor(Date.now()/1000);
+    if(retain&&now-p.ts>90)return;
+    if(p.ts>now+300)return;
+    const name=String(p.peer.display_name||"").trim();
+    if(!name||[...name].length>32)return;
+    let joinedAt=p.joined_at_ms||0;
+    if(joinedAt>Date.now()+300000)joinedAt=Date.now();
+    const known=this.peers.get(peerId);
+    if(!known&&this.peers.size>=32)return;
+    const peer={peer_id:peerId,display_name:name,muted:!!p.peer.muted,sharing:!!p.peer.sharing};
+    this.peers.set(peerId,{info:peer,lastSeen:Date.now(),joinedAtMs:known?known.joinedAtMs:joinedAt});
+    if(this.joined){
+      if(!known){
+        this.h.onPeerJoined(peer);
+        const rest=[];
+        for(const s of this.pending){if(s.from===peerId)this.h.onSignal(s.from,s.payload);else rest.push(s);}
+        this.pending=rest;
+      }else if(known.info.muted!==peer.muted||known.info.sharing!==peer.sharing){
+        this.h.onPeerState(peer);
+      }
+    }
+  }
+  onSignal(topic,payload){
+    const rest=topic.slice(this.base.length+8);
+    const [to,from,...extra]=rest.split("/");
+    if(extra.length||to!==this.myId||from===this.myId||!this.validId(from))return;
+    let env; try{env=JSON.parse(dec.decode(payload));}catch{return;}
+    if(env.from!==from||!env.payload)return; // 送信者ID検証
+    if(this.joined&&this.peers.has(from))this.h.onSignal(from,env.payload);
+    else if(this.pending.length<64&&this.pending.filter(p=>p.from===from).length<16)
+      this.pending.push({from,payload:env.payload,at:Date.now()});
+  }
+  freshOthers(){
+    return [...this.peers.values()]
+      .filter(e=>Date.now()-e.lastSeen<=20000)
+      .map(e=>[e.info.peer_id,e.joinedAtMs])
+      .sort((a,b)=>a[1]-b[1]||(a[0]<b[0]?-1:1));
+  }
+  shouldEvict(others){
+    if(others.length<MAX_PEERS)return false;
+    const rank=others.filter(([id,j])=>j<this.joinedAtMs||(j===this.joinedAtMs&&id<this.myId)).length;
+    return rank>=MAX_PEERS;
+  }
+  tick(){
+    const now=Date.now();
+    if(this.connacked&&now-this.lastRx>30000){this.close();return;} // 半開き検出→再接続へ
+    if(this.connacked&&!this.claimed&&now>=this.collectDeadline){
+      if(this.freshOthers().length>=MAX_PEERS){this.h.onError("部屋が満員です（最大8人）");this.close(true);return;}
+      this.joinedAtMs=Date.now(); this.claimed=true; this.publishPresence();
+      this.claimDeadline=now+1500;
+    }
+    if(this.claimed&&!this.joined&&now>=this.claimDeadline){
+      const others=this.freshOthers();
+      if(this.shouldEvict(others)){
+        this.publish(this.presenceTopic,new Uint8Array(0),true);
+        this.h.onError("部屋が満員です（最大8人）"); this.close(true); return;
+      }
+      this.joined=true;
+      const existing=others.slice(0,MAX_PEERS-1).map(([id])=>this.peers.get(id).info);
+      this.h.onJoined(this.myId,existing);
+      const rest=[];
+      for(const s of this.pending){
+        if(this.peers.has(s.from))this.h.onSignal(s.from,s.payload);else rest.push(s);
+      }
+      this.pending=rest;
+    }
+    if(this.joined&&this.shouldEvict(this.freshOthers())){
+      if(!this.overSince)this.overSince=now;
+      else if(now-this.overSince>=3000){
+        this.publish(this.presenceTopic,new Uint8Array(0),true);
+        this.h.onError("部屋が満員のため退出しました（最大8人）"); this.close(true);
+      }
+    }else this.overSince=null;
+  }
+  pruneStale(){
+    const now=Date.now();
+    for(const [id,e] of this.peers){
+      if(now-e.lastSeen>45000){
+        this.peers.delete(id);
+        this.pending=this.pending.filter(p=>p.from!==id);
+        if(this.joined)this.h.onPeerLeft(id);
+      }
+    }
+    this.pending=this.pending.filter(p=>now-p.at<10000);
+  }
+  sendSignal(to,payload){
+    if(!this.validId(to)||to===this.myId)return;
+    const body=enc.encode(JSON.stringify({from:this.myId,payload}));
+    this.publish(`${this.base}/signal/${to}/${this.myId}`,body,false);
+  }
+  setMuted(m){this.me.muted=m;if(this.claimed)this.publishPresence();}
+  setSharing(s){this.me.sharing=s;if(this.claimed)this.publishPresence();}
+  leave(){
+    if(this.claimed)this.publish(this.presenceTopic,new Uint8Array(0),true);
+    this.send(mqttPacket(0xE0,[]));
+    this.close(true);
+  }
+  close(final){this.final=!!final;try{this.ws.close();}catch{} this.finish();}
+  finish(){
+    if(this.closed)return; this.closed=true;
+    clearTimeout(this.connackTimer);
+    this.timers.forEach(clearInterval);
+    this.h.onClose(this.final);
+  }
+}
+
+// ---------- ICE（STUN + Metered Open Relay TURN、ネイティブ版と同じ） ----------
+async function iceServers(){
+  const username=`${Math.floor(Date.now()/1000)+86400}:kotori`;
+  let credential="";
+  try{
+    const key=await crypto.subtle.importKey("raw",enc.encode("openrelayprojectsecret"),
+      {name:"HMAC",hash:"SHA-1"},false,["sign"]);
+    const sig=await crypto.subtle.sign("HMAC",key,enc.encode(username));
+    credential=btoa(String.fromCharCode(...new Uint8Array(sig)));
+  }catch{}
+  const host="staticauth.openrelay.metered.ca";
+  return [
+    {urls:["stun:stun.l.google.com:19302","stun:stun.cloudflare.com:3478"]},
+    {urls:[`turn:${host}:80?transport=udp`,`turn:${host}:80?transport=tcp`,
+           `turn:${host}:443?transport=tcp`,`turns:${host}:443?transport=tcp`],
+     username,credential}
+  ];
+}
+
+// ---------- 通話本体 ----------
+const state={
+  sig:null,server:PUBLIC_URL,code:"",name:"",myId:"",
+  peers:new Map(), // id -> {info,pc,audioEl,videoEl,li,analyser,restartAttempts,isOfferer}
+  micStream:null,micTrack:null,screenStream:null,screenTrack:null,
+  muted:false,sharing:false,joined:false,leaving:false,reconnectAttempt:0,reconnectTimer:null,
+  audioCtx:null,ice:null
+};
+
+async function ensureMic(){
+  if(state.micTrack)return true;
+  try{
+    state.micStream=await navigator.mediaDevices.getUserMedia({
+      audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+    state.micTrack=state.micStream.getAudioTracks()[0];
+    state.micTrack.enabled=!state.muted;
+    $("micState").textContent="🎙 マイクOK";
+    startMeter(state.micStream,$("micMeter"));
+    return true;
+  }catch(e){
+    $("micState").textContent="マイクが使えないよ（聞く専門で入るね）。ブラウザの設定でマイクを許可してね。";
+    return false;
+  }
+}
+function analyserFor(stream){
+  state.audioCtx=state.audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+  const src=state.audioCtx.createMediaStreamSource(stream);
+  const an=state.audioCtx.createAnalyser(); an.fftSize=512; src.connect(an);
+  return an;
+}
+function levelOf(an){
+  if(!an)return 0;
+  const data=new Uint8Array(an.fftSize); an.getByteTimeDomainData(data);
+  let sum=0; for(const v of data){const d=(v-128)/128;sum+=d*d;}
+  return Math.sqrt(sum/data.length);
+}
+function startMeter(stream,el){
+  const an=analyserFor(stream);
+  (function loop(){el.style.width=Math.min(100,levelOf(an)*300)+"%";requestAnimationFrame(loop);})();
+}
+setInterval(()=>{ // 発話表示
+  for(const p of state.peers.values()){
+    if(p.li)p.li.classList.toggle("speaking",!p.info.muted&&levelOf(p.analyser)>0.03);
+  }
+},150);
+
+function renderPeers(){
+  const ul=$("peers"); ul.innerHTML="";
+  const me=document.createElement("li");
+  me.textContent=`${state.name}（自分）${state.muted?" 🔇":" 🎙"}${state.sharing?" 🖥 共有中":""}`;
+  ul.appendChild(me);
+  for(const p of state.peers.values()){
+    p.li=document.createElement("li");
+    p.li.textContent=`${p.info.display_name}${p.info.muted?" 🔇":" 🎙"}${p.info.sharing?" 🖥 共有中":""}`;
+    ul.appendChild(p.li);
+  }
+}
+
+async function createPeer(info){
+  if(state.peers.has(info.peer_id))return state.peers.get(info.peer_id);
+  const pc=new RTCPeerConnection({iceServers:state.ice});
+  const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,analyser:null};
+  state.peers.set(info.peer_id,peer);
+  // 音声・画面の送受信枠を最初から用意（共有開始は replaceTrack で済む）
+  const audioTx=pc.addTransceiver(state.micTrack||"audio",{direction:"sendrecv"});
+  const videoTx=pc.addTransceiver(state.screenTrack||"video",{direction:"sendrecv"});
+  peer.audioSender=audioTx.sender; peer.videoSender=videoTx.sender;
+  try{ // ネイティブ版は H.264 のみ
+    const codecs=RTCRtpReceiver.getCapabilities("video").codecs
+      .filter(c=>/H264/i.test(c.mimeType));
+    if(codecs.length&&videoTx.setCodecPreferences)videoTx.setCodecPreferences(codecs);
+  }catch{}
+  pc.onicecandidate=ev=>{
+    if(ev.candidate&&state.sig)state.sig.sendSignal(info.peer_id,{
+      kind:"ice_candidate",candidate:ev.candidate.candidate,
+      sdp_mid:ev.candidate.sdpMid,sdp_mline_index:ev.candidate.sdpMLineIndex});
+  };
+  pc.ontrack=ev=>{
+    const stream=ev.streams[0]||new MediaStream([ev.track]);
+    if(ev.track.kind==="audio"){
+      if(!peer.audioEl){peer.audioEl=new Audio();peer.audioEl.autoplay=true;}
+      peer.audioEl.srcObject=stream;
+      peer.audioEl.play().catch(()=>{});
+      try{peer.analyser=analyserFor(stream);}catch{}
+    }else{
+      if(!peer.figure){
+        peer.figure=document.createElement("figure");
+        peer.videoEl=document.createElement("video");
+        peer.videoEl.autoplay=true; peer.videoEl.playsInline=true; peer.videoEl.muted=true;
+        const cap=document.createElement("figcaption");
+        cap.textContent=info.display_name+" の画面";
+        peer.figure.append(peer.videoEl,cap);
+        $("videos").appendChild(peer.figure);
+      }
+      peer.videoEl.srcObject=stream;
+      peer.videoEl.play().catch(()=>{});
+    }
+  };
+  pc.oniceconnectionstatechange=()=>{
+    if(pc.iceConnectionState==="failed"&&peer.isOfferer&&peer.restartAttempts<3){
+      peer.restartAttempts++;
+      setTimeout(()=>offerTo(peer,true),1000);
+    }
+    if(pc.iceConnectionState==="connected")peer.restartAttempts=0;
+  };
+  renderPeers();
+  if(peer.isOfferer)await offerTo(peer,false);
+  return peer;
+}
+async function offerTo(peer,iceRestart){
+  try{
+    const offer=await peer.pc.createOffer(iceRestart?{iceRestart:true}:undefined);
+    await peer.pc.setLocalDescription(offer);
+    state.sig.sendSignal(peer.info.peer_id,{kind:"offer",sdp:offer.sdp});
+  }catch(e){notice("接続の準備に失敗したよ: "+e.message);}
+}
+async function handleSignal(from,payload){
+  let peer=state.peers.get(from);
+  if(!peer){
+    const info=state.sig&&state.sig.peers.get(from)?.info;
+    if(!info)return;
+    peer=await createPeer(info);
+  }
+  try{
+    if(payload.kind==="offer"){
+      await peer.pc.setRemoteDescription({type:"offer",sdp:payload.sdp});
+      const answer=await peer.pc.createAnswer();
+      await peer.pc.setLocalDescription(answer);
+      state.sig.sendSignal(from,{kind:"answer",sdp:answer.sdp});
+    }else if(payload.kind==="answer"){
+      await peer.pc.setRemoteDescription({type:"answer",sdp:payload.sdp});
+    }else if(payload.kind==="ice_candidate"){
+      await peer.pc.addIceCandidate({candidate:payload.candidate,
+        sdpMid:payload.sdp_mid,sdpMLineIndex:payload.sdp_mline_index});
+    }
+  }catch(e){/* 古い候補などは無視 */}
+}
+function removePeer(id){
+  const p=state.peers.get(id); if(!p)return;
+  try{p.pc.close();}catch{}
+  if(p.figure)p.figure.remove();
+  state.peers.delete(id); renderPeers();
+}
+function clearPeers(){for(const id of [...state.peers.keys()])removePeer(id);}
+
+async function connect(){
+  state.ice=state.ice||await iceServers();
+  $("status").textContent=state.reconnectAttempt?"再接続中…":"接続中…";
+  state.sig=new MqttSignaling(state.server,state.code,state.name,{
+    onJoined:async(myId,existing)=>{
+      state.myId=myId; state.joined=true; state.reconnectAttempt=0;
+      $("status").textContent="入室したよ🐦 招待文を友達に送ってね";
+      state.sig.setMuted(state.muted); state.sig.setSharing(state.sharing);
+      renderPeers();
+      for(const info of existing)await createPeer(info);
+    },
+    onPeerJoined:info=>createPeer(info),
+    onPeerLeft:id=>removePeer(id),
+    onPeerState:info=>{
+      const p=state.peers.get(info.peer_id);
+      if(p){p.info=info;renderPeers();}
+    },
+    onSignal:handleSignal,
+    onError:msg=>notice(msg),
+    onClose:final=>{
+      clearPeers(); state.joined=false;
+      if(final||state.leaving)return;
+      const delays=[1,2,4,8,15];
+      const wait=delays[Math.min(state.reconnectAttempt,delays.length-1)];
+      state.reconnectAttempt++;
+      $("status").textContent=`切断されたよ。${wait}秒後に自動で再接続するね`;
+      state.reconnectTimer=setTimeout(connect,wait*1000);
+    }
+  });
+}
+
+async function enter(server,code){
+  const name=$("name").value.trim();
+  if(!name||[...name].length>32){notice("表示名を1〜32文字で入れてね");$("name").focus();return;}
+  notice("");
+  state.server=server; state.code=code; state.name=name;
+  state.leaving=false; state.reconnectAttempt=0;
+  await ensureMic();
+  $("lobby").classList.add("hidden");
+  $("room").classList.remove("hidden");
+  $("roomCode").textContent=code;
+  updateShareButton();
+  await connect();
+}
+function inviteText(){
+  return `Kotori Callで話そう🐦 サーバー: ${state.server} ルームコード: ${state.code}`;
+}
+async function copyText(text,msg){
+  try{await navigator.clipboard.writeText(text);notice(msg);}
+  catch{
+    const ta=document.createElement("textarea");ta.value=text;document.body.appendChild(ta);
+    ta.select();document.execCommand("copy");ta.remove();notice(msg);
+  }
+}
+function updateShareButton(){
+  const can=!!(navigator.mediaDevices&&navigator.mediaDevices.getDisplayMedia);
+  $("share").disabled=!can&&!state.sharing;
+  $("shareNote").textContent=can?""
+    :"このブラウザ（iPad Safariなど）では画面共有の送信ができないよ。受信と音声通話はできるよ。";
+  $("share").textContent=state.sharing?"🖥 共有を止める":"🖥 画面を共有";
+}
+
+$("create").onclick=()=>enter(PUBLIC_URL,generateCode());
+$("join").onclick=()=>{
+  const parsed=parseInvite($("invite").value);
+  if(!parsed){notice("招待文を読み取れなかったよ。丸ごと貼ってね");return;}
+  enter(parsed.server,parsed.code);
+};
+$("copyInvite").onclick=()=>copyText(inviteText(),"招待文をコピーしたよ🐦 友達に送ってね");
+$("copyLink").onclick=()=>{
+  const url=new URL(location.href);
+  url.searchParams.set("code",state.code);
+  copyText(url.toString(),"招待リンクをコピーしたよ🐦");
+};
+$("mute").onclick=async()=>{
+  if(!state.micTrack){await ensureMic();
+    for(const p of state.peers.values())p.audioSender.replaceTrack(state.micTrack);}
+  state.muted=!state.muted;
+  if(state.micTrack)state.micTrack.enabled=!state.muted;
+  $("mute").textContent=state.muted?"🎙 ミュート解除":"🔇 ミュート";
+  if(state.sig)state.sig.setMuted(state.muted);
+  renderPeers();
+};
+$("share").onclick=async()=>{
+  if(state.sharing){stopShare();return;}
+  try{
+    state.screenStream=await navigator.mediaDevices.getDisplayMedia({
+      video:{frameRate:{ideal:30,max:60}},audio:false});
+  }catch(e){
+    notice("画面共有を始められなかったよ: "+e.message);return;
+  }
+  state.screenTrack=state.screenStream.getVideoTracks()[0];
+  state.screenTrack.onended=()=>stopShare();
+  for(const p of state.peers.values())p.videoSender.replaceTrack(state.screenTrack);
+  state.sharing=true;
+  if(state.sig)state.sig.setSharing(true);
+  updateShareButton(); renderPeers();
+};
+function stopShare(){
+  if(state.screenStream)state.screenStream.getTracks().forEach(t=>t.stop());
+  state.screenStream=null; state.screenTrack=null; state.sharing=false;
+  for(const p of state.peers.values())p.videoSender.replaceTrack(null);
+  if(state.sig)state.sig.setSharing(false);
+  updateShareButton(); renderPeers();
+}
+$("leave").onclick=()=>{
+  state.leaving=true;
+  clearTimeout(state.reconnectTimer);
+  if(state.sharing)stopShare();
+  if(state.sig)state.sig.leave();
+  clearPeers();
+  $("room").classList.add("hidden");
+  $("lobby").classList.remove("hidden");
+  notice("退出したよ。またね🐦");
+};
+window.addEventListener("beforeunload",()=>{if(state.sig&&state.joined)state.sig.leave();});
+
+// 招待リンク（?code=…）で開かれたら自動入力
+const params=new URLSearchParams(location.search);
+if(params.get("code")){
+  $("invite").value=`Kotori Callで話そう🐦 サーバー: ${PUBLIC_URL} ルームコード: ${params.get("code")}`;
+  notice("招待リンクだよ。表示名を入れて「部屋に入る」を押してね");
+}
+$("name").value=localStorage.getItem("kotori-name")||"";
+$("name").addEventListener("change",()=>localStorage.setItem("kotori-name",$("name").value.trim()));
+</script>
+</body>
+</html>

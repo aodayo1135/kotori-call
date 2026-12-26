@@ -67,6 +67,30 @@ WebRTC で直接届きます。注意:
 アカウント登録は不要です。コードを知っている人だけが入れる形です。
 別途サーバーを立てたい場合は下記「シグナリングサーバー」も使えます（全員が同じサーバーを指定）。
 
+### ブラウザ版（iPad / 友達向け、インストール・署名不要）
+
+`web/index.html` が単一ファイルのブラウザ版です。Windows / Android / iPad
+アプリと同じ部屋（ログイン不要MQTT・20文字コード・招待文）に入れます。
+表示名を入れて「🐦 部屋を作る」か、招待文を貼って「部屋に入る」だけです。
+招待リンク（`?code=…`）でも開けます。
+
+- 音声通話・ミュート・発話表示・マイクメーター・画面共有の**受信**・
+  自動再接続に対応（最大8人、TURN中継もアプリ版と同じ）
+- 画面共有の**送信**は `getDisplayMedia` 対応ブラウザ（PCのChrome/Edge等）
+  のみ。iPad Safari では送信できないため、その旨を画面に表示します
+  （受信と音声は使えます）
+- 外部CDN依存なし（MQTT over WebSocketも自前実装）。HTTPSで配信すれば
+  そのまま動きます（マイク権限のためHTTPS必須）
+
+公開方法の例:
+
+- **GitHub Pages**: リポジトリの Settings → Pages → Source を
+  「Deploy from a branch」、Branch を `main` / `/ (root)` にすると
+  `https://aodayo1135.github.io/kotori-call/web/` で開けます
+  （この設定はリポジトリ所有者の手作業です）
+- ローカル確認: `python3 -m http.server -d web 8000` で
+  `http://localhost:8000/`（localhostはマイク権限OK）
+
 ## アーキテクチャ
 
 ```
@@ -125,6 +149,7 @@ kotori-call/
 ├── apps/
 │   └── kotori-windows/    # Windows 11クライアント（egui、cpal/scrapはfeature）
 ├── android/               # Androidアプリ（Kotlin最小シェル、Gradle）
+├── web/                   # ブラウザ版（単一HTML、署名・インストール不要）
 └── .github/workflows/     # Windows .exe / Android .apk のCIビルド
 ```
 
