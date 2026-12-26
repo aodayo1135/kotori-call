@@ -22,12 +22,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.net.Inet4Address
@@ -156,6 +158,18 @@ class MainActivity : Activity() {
             text = ""
             textSize = 32f
             setTextColor(ink)
+            // 20文字コードが幅から溢れないよう1行のまま自動縮小する
+            // (API 26+、minSdk 28)。幅が確定していないと縮小が効かない
+            // ので MATCH_PARENT にする。
+            setSingleLine(true)
+            ellipsize = null
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setAutoSizeTextTypeUniformWithConfiguration(
+                12, 32, 1, TypedValue.COMPLEX_UNIT_SP
+            )
         }
         copyButton = Button(this).apply {
             text = "招待文をコピー"
@@ -229,14 +243,27 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
             contentDescription = "相手の画面"
+            // ScrollView 内では weight が効かないので固定高さ（240dp）。
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
+                (240f * resources.displayMetrics.density).toInt()
             )
         }
         root.addView(remoteView)
-        setContentView(root)
+        // 部品が増えて画面に収まらない端末でも下部まで見えるよう
+        // 全体をスクロール可能にする。
+        val scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(Color.rgb(250, 246, 238))
+            addView(
+                root,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        setContentView(scrollView)
         updateButtons()
     }
 

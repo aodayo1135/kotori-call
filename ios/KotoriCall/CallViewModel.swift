@@ -14,6 +14,9 @@ final class CallViewModel: ObservableObject {
     @Published private(set) var statusText = "未接続"
     @Published private(set) var isInRoom = false
     @Published private(set) var isConnecting = false
+    /// 退出処理中。完了前に再入室すると古い退出が新しい通話を
+    /// 殺し得るので、終わるまで入室操作を受け付けない。
+    @Published private(set) var isLeaving = false
     @Published private(set) var isMuted = false
     @Published private(set) var remoteImage: UIImage?
     @Published var message: String?
@@ -38,12 +41,15 @@ final class CallViewModel: ObservableObject {
     /// 部屋を作る: 秘密コードを生成し、ログイン不要モードでそのまま入る。
     /// 友達は招待文を貼るだけ（アカウントもポート開放も不要）。
     func createRoom() {
+        guard !isInRoom, !isConnecting, !isLeaving else { return }
         serverURL = Self.publicSignalingURL
         roomCode = NativeBridge.generateRoomCode()
         join()
     }
 
     func join() {
+        // 接続中・退出中・入室中の二重入室を止める（join/leave 直列化）。
+        guard !isInRoom, !isConnecting, !isLeaving else { return }
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let server = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let code = roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -90,13 +96,22 @@ final class CallViewModel: ObservableObject {
     }
 
     func leave() {
+        guard isInRoom, !isLeaving else { return }
         stopAudioAndTimers()
         isInRoom = false
         isMuted = false
         remoteImage = nil
-        statusText = "退出しました"
-        Task.detached(priority: .userInitiated) {
-            NativeBridge.leaveRoom()
+        // 退出完了までは「退出中…」を表示し、入室ボタンを止める。
+        // 先に再入室できると、遅れて終わる退出処理（Rust 側の
+        // teardown）が新しい通話を切ってしまうため。
+        isLeaving = true
+        statusText = "退出中…"
+        Task {
+            await Task.detached(priority: .userInitiated) {
+                NativeBridge.leaveRoom()
+            }.value
+            isLeaving = false
+            statusText = "退出しました"
         }
     }
 

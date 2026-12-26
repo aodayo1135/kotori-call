@@ -8,7 +8,9 @@ mod audio;
 mod screen;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::Arc;
 
 use eframe::egui;
 use kotori_client::{CallConfig, CallEvent};
@@ -24,6 +26,19 @@ const HOST_PORT: u16 = 8080;
 const TAILSCALE_DOWNLOAD_URL: &str = "https://tailscale.com/download";
 /// Tailscale IP の再検出間隔（インストール・ログイン後に自動で気づくため）。
 const TAILSCALE_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// マイクPCMキュー（cpalコールバック→転送スレッド）の上限。満杯なら捨てる。
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+const MIC_PCM_QUEUE: usize = 4;
+/// 転送済みで通話スレッド未処理のマイクPCM上限（無制限チャネルでも溜めない）。
+const MIC_IN_FLIGHT: usize = 8;
+/// マイク音量メーター通知キューの上限（満杯なら捨てる。表示は次で追いつく）。
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+const MIC_LEVEL_QUEUE: usize = 4;
+/// 画面フレームキュー（キャプチャ→転送スレッド）の上限。BGRAは大きいので
+/// 少なくし、転送側で最新フレームだけ残して古い分を捨てる。
+const SCREEN_FRAME_QUEUE: usize = 2;
+/// 転送済みで通話スレッド未処理の画面フレーム上限。
+const SCREEN_IN_FLIGHT: usize = 1;
 
 // Kotori 本体（軽くて、静かな、みんなの巣）に寄せた配色:
 // 温かい生成り色の背景、墨色の文字、葉っぱの緑のアクセント、巣の茶色。
@@ -35,7 +50,8 @@ const LEAF: egui::Color32 = egui::Color32::from_rgb(95, 122, 94);
 const NEST: egui::Color32 = egui::Color32::from_rgb(166, 124, 82);
 
 /// 日本語フォント候補（優先順）。Windows 11 標準の游ゴシック→メイリオ→
-/// MS ゴシック。exeにフォントを同梱せず、OSのフォントを起動時に読むので
+/// MS ゴシックを最優先にし、Linux/macOS 開発環境向け候補を後ろに置く。
+/// exeにフォントを同梱せず、OSのフォントを起動時に読むので
 /// exeサイズは増えない（軽さ維持）。
 const JAPANESE_FONT_FILES: &[&str] = &[
     "YuGothM.ttc",  // 游ゴシック Medium（Windows 10/11 標準）
@@ -43,6 +59,19 @@ const JAPANESE_FONT_FILES: &[&str] = &[
     "meiryo.ttc",   // メイリオ
     "msgothic.ttc", // MS ゴシック
     "BIZ-UDGothicR.ttc",
+    // Linux（/usr/share/fonts/opentype/noto/ など配下に置かれる）
+    "NotoSansCJK-Regular.ttc",
+    "NotoSansCJKjp-Regular.otf",
+    "NotoSansJP-Regular.otf",
+    "NotoSansJP-Regular.ttf",
+    "NotoSansJP[wght].ttf",
+    "ipaexg.ttf", // IPAexゴシック
+    "ipag.ttf",   // IPAゴシック
+    "ipagp.ttf",  // IPA Pゴシック
+    "TakaoGothic.ttf",
+    "VL-Gothic-Regular.ttf",
+    // macOS
+    "Hiragino Sans GB.ttc",
 ];
 /// 絵文字フォント候補（🐦🟢🎙などの表示用）。
 const EMOJI_FONT_FILES: &[&str] = &["seguiemj.ttf"];
@@ -54,23 +83,76 @@ fn font_dirs() -> Vec<std::path::PathBuf> {
         dirs.push(std::path::PathBuf::from(windir).join("Fonts"));
     }
     dirs.push(std::path::PathBuf::from(r"C:\Windows\Fonts"));
-    // 開発用フォールバック（Linux/macOSで起動した場合）
+    // 開発用フォールバック（Linux/macOSで起動した場合）。
+    // Linuxは /usr/share/fonts/opentype/noto/ のように一段深い場所に
+    // 置かれるため、配下を再帰探索する（find_font 参照）。
     dirs.push(std::path::PathBuf::from("/usr/share/fonts"));
+    dirs.push(std::path::PathBuf::from("/usr/local/share/fonts"));
+    if let Ok(home) = std::env::var("HOME") {
+        let home = std::path::PathBuf::from(home);
+        dirs.push(home.join(".local/share/fonts"));
+        dirs.push(home.join(".fonts"));
+    }
     dirs.push(std::path::PathBuf::from("/System/Library/Fonts"));
+    dirs.push(std::path::PathBuf::from("/Library/Fonts"));
     dirs
 }
 
-/// 候補ファイル名のうち最初に存在するものを返す。
-fn first_existing_font(
-    dirs: &[std::path::PathBuf],
+/// フォント探索で潜る深さの上限（シンボリックリンクの循環でも止まる）。
+const FONT_SEARCH_MAX_DEPTH: usize = 6;
+
+/// ディレクトリ配下を再帰探索し、候補のうち優先順位が最も高いファイルを返す。
+/// Linux の /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc のように
+/// サブディレクトリに置かれたフォントも見つける。同じ候補が複数あれば
+/// パスの辞書順で先のもの（決定的に選ぶ）。
+fn find_font_in_tree(
+    root: &std::path::Path,
     file_names: &[&str],
-    exists: impl Fn(&std::path::Path) -> bool,
-) -> Option<std::path::PathBuf> {
-    file_names.iter().find_map(|name| {
-        dirs.iter()
-            .map(|dir| dir.join(name))
-            .find(|path| exists(path))
-    })
+) -> Option<(usize, std::path::PathBuf)> {
+    let mut best: Option<(usize, std::path::PathBuf)> = None;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < FONT_SEARCH_MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(priority) = file_names.iter().position(|candidate| *candidate == name) {
+                let better = match &best {
+                    None => true,
+                    Some((best_priority, best_path)) => {
+                        priority < *best_priority
+                            || (priority == *best_priority && path < *best_path)
+                    }
+                };
+                if better {
+                    best = Some((priority, path));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// 全ディレクトリを再帰探索し、候補の優先順位が最も高いフォントを返す。
+/// Windows候補（游ゴシック等）がどこかにあれば Linux候補より優先する。
+fn find_font(dirs: &[std::path::PathBuf], file_names: &[&str]) -> Option<std::path::PathBuf> {
+    dirs.iter()
+        .filter_map(|dir| find_font_in_tree(dir, file_names))
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, path)| path)
 }
 
 /// OSの日本語フォントを egui に登録する。egui既定フォントには日本語グリフが
@@ -80,7 +162,7 @@ fn install_japanese_fonts(ctx: &egui::Context) {
     let dirs = font_dirs();
     let mut fonts = egui::FontDefinitions::default();
     let mut loaded = false;
-    if let Some(path) = first_existing_font(&dirs, JAPANESE_FONT_FILES, |p| p.is_file()) {
+    if let Some(path) = find_font(&dirs, JAPANESE_FONT_FILES) {
         if let Ok(bytes) = std::fs::read(&path) {
             fonts.font_data.insert(
                 "kotori-japanese".to_owned(),
@@ -96,7 +178,7 @@ fn install_japanese_fonts(ctx: &egui::Context) {
             loaded = true;
         }
     }
-    if let Some(path) = first_existing_font(&dirs, EMOJI_FONT_FILES, |p| p.is_file()) {
+    if let Some(path) = find_font(&dirs, EMOJI_FONT_FILES) {
         if let Ok(bytes) = std::fs::read(&path) {
             fonts
                 .font_data
@@ -211,6 +293,109 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+/// マイク／画面の送信ゲート。入室・共有中だけ開き、セッション世代
+/// （epoch）で「今のセッションで録れた分」だけを通す。未入室・接続中に
+/// 録れた音声や、退出前の画面フレームが、入室・再入室後に遅れて相手へ
+/// 届くことを防ぐ。
+struct MediaGate {
+    live: AtomicBool,
+    epoch: Arc<AtomicU64>,
+}
+
+impl MediaGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            live: AtomicBool::new(false),
+            epoch: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// キャプチャ側コールバックへ渡す世代カウンタ（取得時点の世代を付ける）。
+    fn epoch_handle(&self) -> Arc<AtomicU64> {
+        self.epoch.clone()
+    }
+
+    fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// 新しいセッションの世代を発行する（ゲートはまだ開けない）。
+    /// 先に世代を通話スレッドへ伝えてから `open` することで、
+    /// ミュート状態などの先行コマンドより音声が先に届かないようにする。
+    fn begin(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn open(&self) {
+        self.live.store(true, Ordering::SeqCst);
+    }
+
+    /// ゲートを閉じ、世代も進めて転送途中の分を無効化する。
+    fn close(&self) {
+        self.live.store(false, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// この世代のメディアを相手へ送ってよいか。
+    fn accepts(&self, epoch: u64) -> bool {
+        self.live.load(Ordering::SeqCst) && self.current_epoch() == epoch
+    }
+}
+
+/// 転送済み・未処理メディア数の上限。UIコマンド用チャネル自体は
+/// 無制限でも、メディアだけはこの数を超えて溜まらない。
+struct InFlightLimiter {
+    limit: usize,
+    count: AtomicUsize,
+}
+
+impl InFlightLimiter {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            count: AtomicUsize::new(0),
+        })
+    }
+
+    /// 枠を1つ取る。満杯なら false（呼び側はその分を捨てる）。
+    fn try_acquire(&self) -> bool {
+        let mut current = self.count.load(Ordering::SeqCst);
+        loop {
+            if current >= self.limit {
+                return false;
+            }
+            match self.count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// 通話スレッドが処理し終えたら枠を返す。
+    fn release(&self) {
+        let mut current = self.count.load(Ordering::SeqCst);
+        loop {
+            if current == 0 {
+                return;
+            }
+            match self.count.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
 /// UI → 通話スレッドへの指示。
 #[allow(dead_code)] // AudioPcm は audio feature 有効時に使う
 enum UiCommand {
@@ -224,11 +409,15 @@ enum UiCommand {
         room_code: String,
         display_name: String,
     },
+    /// 退出。接続中なら入室処理のキャンセルとして扱う。
     Leave,
     SetMuted(bool),
-    SetSharing(bool, ScreenShareProfile),
-    AudioPcm(Vec<i16>),
-    ScreenBgra(Vec<u8>, u32, u32),
+    /// 入室後に有効なマイク世代。これと合わないPCMは通話スレッドで捨てる。
+    SetAudioEpoch(u64),
+    /// 画面共有の開始/停止（開始時の世代と合わないフレームは捨てる）。
+    SetSharing(bool, ScreenShareProfile, u64),
+    AudioPcm(u64, Vec<i16>),
+    ScreenBgra(u64, Vec<u8>, u32, u32),
 }
 
 /// 通話スレッド → UI への通知。
@@ -288,6 +477,13 @@ struct KotoriApp {
     speaking_peers: HashSet<String>,
     cmd_tx: Sender<UiCommand>,
     event_rx: Receiver<UiEvent>,
+    /// マイク送信ゲート（入室中だけ開く。音量メーターは閉じていても動く）。
+    mic_gate: Arc<MediaGate>,
+    /// 画面送信ゲート（共有中だけ開く）。
+    screen_gate: Arc<MediaGate>,
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+    mic_in_flight: Arc<InFlightLimiter>,
+    screen_in_flight: Arc<InFlightLimiter>,
     #[allow(dead_code)] // audio feature 有効時に使う
     playback: audio::PlaybackBuffer,
     #[cfg(feature = "audio")]
@@ -303,7 +499,15 @@ impl Default for KotoriApp {
         let (event_tx, event_rx) = channel::<UiEvent>();
         let (tailscale_install_tx, tailscale_install_rx) = channel::<String>();
         let playback = audio::new_playback_buffer();
-        spawn_call_thread(cmd_rx, event_tx, playback.clone());
+        let mic_in_flight = InFlightLimiter::new(MIC_IN_FLIGHT);
+        let screen_in_flight = InFlightLimiter::new(SCREEN_IN_FLIGHT);
+        spawn_call_thread(
+            cmd_rx,
+            event_tx,
+            playback.clone(),
+            mic_in_flight.clone(),
+            screen_in_flight.clone(),
+        );
         Self {
             server_url: PUBLIC_SIGNALING_URL.into(),
             room_code: String::new(),
@@ -336,6 +540,10 @@ impl Default for KotoriApp {
             speaking_peers: HashSet::new(),
             cmd_tx,
             event_rx,
+            mic_gate: MediaGate::new(),
+            screen_gate: MediaGate::new(),
+            mic_in_flight,
+            screen_in_flight,
             playback,
             #[cfg(feature = "audio")]
             audio_io: None,
@@ -459,12 +667,105 @@ fn pcm_level(pcm: &[i16]) -> f32 {
     ((rms / i16::MAX as f64) * 4.0).clamp(0.0, 1.0) as f32
 }
 
+/// 入室タスクの結果。内蔵サーバーと招待先は、キャンセルされても
+/// 通話スレッド側で回収できるよう結果に含めて返す。
+struct JoinOutcome {
+    result: Result<kotori_client::CallHandle, String>,
+    invite: Option<(String, InviteKind)>,
+    embedded: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+/// 入室処理の管理。入室は別タスクで走らせ、通話スレッドの select を
+/// 止めない（接続中でも退出＝キャンセルを受け付けられる）。
+///
+/// キャンセル時にタスクを abort しない理由: join_room の内部では
+/// 通話アクターが別タスクで動いており、入室 future を捨てても
+/// アクターは部屋に入り続けて幽霊参加者になる。代わりに
+/// 「孤児」として完了まで見届け、成功していたら即 leave する。
+struct JoinManager {
+    active: Option<tokio::task::JoinHandle<JoinOutcome>>,
+    orphaned: Vec<tokio::task::JoinHandle<JoinOutcome>>,
+}
+
+impl JoinManager {
+    fn new() -> Self {
+        Self {
+            active: None,
+            orphaned: Vec::new(),
+        }
+    }
+
+    fn is_connecting(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.active.is_some() || !self.orphaned.is_empty()
+    }
+
+    /// 入室タスクを開始する。接続中なら開始せず false
+    /// （spawn 自体をしないので、捨てたタスクが幽霊入室することもない）。
+    fn start_with(&mut self, spawn: impl FnOnce() -> tokio::task::JoinHandle<JoinOutcome>) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        self.active = Some(spawn());
+        true
+    }
+
+    /// 接続中の入室をキャンセル扱いにする。タスク自体は孤児として
+    /// 完了まで見届ける（成功していたら回収時に即退出させる）。
+    fn cancel_active(&mut self) -> bool {
+        match self.active.take() {
+            Some(task) => {
+                self.orphaned.push(task);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 終わった入室タスクを回収する。
+    /// 戻り値は（現在の入室の結果, キャンセル済み入室の結果一覧）。
+    async fn reap_finished(&mut self) -> (Option<Result<JoinOutcome, String>>, Vec<JoinOutcome>) {
+        let mut active_outcome = None;
+        if self
+            .active
+            .as_ref()
+            .map(|task| task.is_finished())
+            .unwrap_or(false)
+        {
+            if let Some(task) = self.active.take() {
+                active_outcome = Some(
+                    task.await
+                        .map_err(|e| format!("入室処理が異常終了しました: {e}")),
+                );
+            }
+        }
+        let mut orphaned_outcomes = Vec::new();
+        let mut i = 0;
+        while i < self.orphaned.len() {
+            if self.orphaned[i].is_finished() {
+                let task = self.orphaned.remove(i);
+                if let Ok(outcome) = task.await {
+                    orphaned_outcomes.push(outcome);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        (active_outcome, orphaned_outcomes)
+    }
+}
+
 /// 通話スレッド: tokio ランタイムで kotori-client を回す。
 fn spawn_call_thread(
     cmd_rx: Receiver<UiCommand>,
     event_tx: Sender<UiEvent>,
     #[allow(dead_code)] // audio feature 有効時に使う
     playback: audio::PlaybackBuffer,
+    mic_in_flight: Arc<InFlightLimiter>,
+    screen_in_flight: Arc<InFlightLimiter>,
 ) {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -475,6 +776,11 @@ fn spawn_call_thread(
             let mut handle: Option<kotori_client::CallHandle> = None;
             // 内蔵シグナリングサーバー（部屋を作った時に起動し、退出後も再利用する）
             let mut embedded_server: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
+            let mut joins = JoinManager::new();
+            // 今のセッションで有効なメディア世代。合わない分は捨てる
+            // （接続中・退出前に録れた音声/画面が遅れて届かないため）。
+            let mut audio_epoch: Option<u64> = None;
+            let mut screen_epoch: Option<u64> = None;
             let mut decoder = kotori_client::media::H264Decoder::new().ok();
             // std mpsc を tokio 側で受けるための橋渡し
             let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -490,73 +796,167 @@ fn spawn_call_thread(
                     cmd = bridge_rx.recv() => {
                         match cmd {
                             Some(UiCommand::Join { server_url, room_code, display_name }) => {
-                                match kotori_client::join_room(
-                                    &server_url, &room_code, &display_name, CallConfig::default(),
-                                ).await {
-                                    Ok(h) => {
-                                        let _ = event_tx.send(UiEvent::Joined(h.peers.clone()));
-                                        handle = Some(h);
-                                    }
-                                    Err(e) => {
-                                        let _ = event_tx.send(UiEvent::Disconnected(Some(e)));
-                                    }
+                                if handle.is_none() && !joins.is_connecting() {
+                                    audio_epoch = None;
+                                    screen_epoch = None;
+                                    // 入室は別タスク。await 中も select が回るので
+                                    // 接続中に退出（キャンセル）を受け付けられる。
+                                    joins.start_with(|| {
+                                        tokio::spawn(async move {
+                                            JoinOutcome {
+                                                result: kotori_client::join_room(
+                                                    &server_url,
+                                                    &room_code,
+                                                    &display_name,
+                                                    CallConfig::default(),
+                                                )
+                                                .await,
+                                                invite: None,
+                                                embedded: None,
+                                            }
+                                        })
+                                    });
                                 }
                             }
                             Some(UiCommand::CreateRoom { room_code, display_name }) => {
-                                if embedded_server.is_none() {
-                                    match kotori_signaling::start_embedded(HOST_PORT).await {
-                                        Ok(task) => embedded_server = Some(task),
-                                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                                            // 既に起動済み（前回の自分など）。そのまま再利用する
-                                        }
-                                        Err(e) => {
-                                            let _ = event_tx.send(UiEvent::Disconnected(Some(
-                                                format!(
-                                                    "内蔵サーバーを起動できませんでした: {e}"
-                                                ),
-                                            )));
-                                            continue;
-                                        }
-                                    }
-                                }
-                                if let Some((ip, kind)) = invite_ip() {
-                                    let _ = event_tx.send(UiEvent::InviteUrl(
-                                        format!("ws://{ip}:{HOST_PORT}/ws"),
-                                        kind,
-                                    ));
-                                }
-                                let server_url = format!("ws://127.0.0.1:{HOST_PORT}/ws");
-                                match kotori_client::join_room(
-                                    &server_url, &room_code, &display_name, CallConfig::default(),
-                                ).await {
-                                    Ok(h) => {
-                                        let _ = event_tx.send(UiEvent::Joined(h.peers.clone()));
-                                        handle = Some(h);
-                                    }
-                                    Err(e) => {
-                                        let _ = event_tx.send(UiEvent::Disconnected(Some(e)));
-                                    }
+                                if handle.is_none() && !joins.is_connecting() {
+                                    audio_epoch = None;
+                                    screen_epoch = None;
+                                    let embedded = embedded_server.take();
+                                    joins.start_with(|| {
+                                        tokio::spawn(async move {
+                                            let mut embedded = embedded;
+                                            if embedded.is_none() {
+                                                match kotori_signaling::start_embedded(HOST_PORT)
+                                                    .await
+                                                {
+                                                    Ok(task) => embedded = Some(task),
+                                                    Err(e)
+                                                        if e.kind()
+                                                            == std::io::ErrorKind::AddrInUse =>
+                                                    {
+                                                        // 既に起動済み（前回の自分など）。
+                                                        // そのまま再利用する
+                                                    }
+                                                    Err(e) => {
+                                                        return JoinOutcome {
+                                                            result: Err(format!(
+                                                                "内蔵サーバーを起動できませんでした: {e}"
+                                                            )),
+                                                            invite: None,
+                                                            embedded: None,
+                                                        };
+                                                    }
+                                                }
+                                            }
+                                            let invite = invite_ip().map(|(ip, kind)| {
+                                                (format!("ws://{ip}:{HOST_PORT}/ws"), kind)
+                                            });
+                                            let server_url =
+                                                format!("ws://127.0.0.1:{HOST_PORT}/ws");
+                                            JoinOutcome {
+                                                result: kotori_client::join_room(
+                                                    &server_url,
+                                                    &room_code,
+                                                    &display_name,
+                                                    CallConfig::default(),
+                                                )
+                                                .await,
+                                                invite,
+                                                embedded,
+                                            }
+                                        })
+                                    });
                                 }
                             }
                             Some(UiCommand::Leave) => {
+                                audio_epoch = None;
+                                screen_epoch = None;
                                 if let Some(h) = handle.take() { h.leave(); }
+                                // 接続中なら入室をキャンセル扱いにし、UIは即
+                                // 切断表示へ戻す。入室が後から成功しても
+                                // 回収時に即退出させるので幽霊入室しない。
+                                joins.cancel_active();
                                 let _ = event_tx.send(UiEvent::Disconnected(None));
                             }
                             Some(UiCommand::SetMuted(m)) => {
                                 if let Some(h) = &handle { h.set_muted(m); }
                             }
-                            Some(UiCommand::SetSharing(s, profile)) => {
+                            Some(UiCommand::SetAudioEpoch(epoch)) => {
+                                if handle.is_some() {
+                                    audio_epoch = Some(epoch);
+                                }
+                            }
+                            Some(UiCommand::SetSharing(s, profile, epoch)) => {
+                                screen_epoch = if s && handle.is_some() {
+                                    Some(epoch)
+                                } else {
+                                    None
+                                };
                                 if let Some(h) = &handle { h.set_sharing(s, profile); }
                             }
-                            Some(UiCommand::AudioPcm(pcm)) => {
-                                if let Some(h) = &handle { h.send_audio_pcm(pcm); }
+                            Some(UiCommand::AudioPcm(epoch, pcm)) => {
+                                mic_in_flight.release();
+                                if audio_epoch == Some(epoch) {
+                                    if let Some(h) = &handle { h.send_audio_pcm(pcm); }
+                                }
                             }
-                            Some(UiCommand::ScreenBgra(data, w, h)) => {
-                                if let Some(handle) = &handle {
-                                    handle.send_screen_bgra(data, w, h);
+                            Some(UiCommand::ScreenBgra(epoch, data, w, h)) => {
+                                screen_in_flight.release();
+                                if screen_epoch == Some(epoch) {
+                                    if let Some(handle) = &handle {
+                                        handle.send_screen_bgra(data, w, h);
+                                    }
                                 }
                             }
                             None => break,
+                        }
+                    }
+                    // 入室タスクの完了を見張る（接続中・キャンセル済みの間だけ）。
+                    // コマンド/イベントの受信はこの待ちで止まらない。
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)),
+                        if joins.has_pending() =>
+                    {
+                        let (active_outcome, orphaned_outcomes) =
+                            joins.reap_finished().await;
+                        for outcome in orphaned_outcomes {
+                            if embedded_server.is_none() {
+                                embedded_server = outcome.embedded;
+                            }
+                            // キャンセル後に成功していた入室は即退出する。
+                            if let Ok(h) = outcome.result {
+                                h.leave();
+                            }
+                        }
+                        if let Some(outcome) = active_outcome {
+                            match outcome {
+                                Ok(JoinOutcome { result: Ok(h), invite, embedded }) => {
+                                    if embedded_server.is_none() {
+                                        embedded_server = embedded;
+                                    }
+                                    let peers = h.peers.clone();
+                                    handle = Some(h);
+                                    let _ = event_tx.send(UiEvent::Joined(peers));
+                                    if let Some((url, kind)) = invite {
+                                        let _ = event_tx.send(UiEvent::InviteUrl(url, kind));
+                                    }
+                                }
+                                Ok(JoinOutcome { result: Err(e), embedded, .. }) => {
+                                    if embedded_server.is_none() {
+                                        embedded_server = embedded;
+                                    }
+                                    audio_epoch = None;
+                                    screen_epoch = None;
+                                    let _ = event_tx
+                                        .send(UiEvent::Disconnected(Some(e)));
+                                }
+                                Err(e) => {
+                                    audio_epoch = None;
+                                    screen_epoch = None;
+                                    let _ = event_tx
+                                        .send(UiEvent::Disconnected(Some(e)));
+                                }
+                            }
                         }
                     }
                     event = async {
@@ -607,6 +1007,8 @@ fn spawn_call_thread(
                             }
                             Some(CallEvent::Disconnected) => {
                                 handle = None;
+                                audio_epoch = None;
+                                screen_epoch = None;
                                 let _ = event_tx.send(UiEvent::Disconnected(None));
                             }
                             Some(CallEvent::Joined { peers, .. }) => {
@@ -616,6 +1018,8 @@ fn spawn_call_thread(
                             None => {
                                 // イベントが尽きたら UI を入室中のまま固まらせない
                                 if handle.take().is_some() {
+                                    audio_epoch = None;
+                                    screen_epoch = None;
                                     let _ = event_tx.send(UiEvent::Disconnected(None));
                                 }
                             }
@@ -637,10 +1041,16 @@ impl KotoriApp {
                     // 入室前にミュートしていた／前回ミュートで退出した場合は
                     // 新しいセッション（既定はミュート解除）へ状態を合わせる。
                     // 合わせないと UI はミュート表示なのに声が相手へ届く。
-                    // マイク開始より先に送って順序を保証する。
+                    // マイクゲートを開くより先に送って順序を保証する。
                     if self.muted {
                         let _ = self.cmd_tx.send(UiCommand::SetMuted(true));
                     }
+                    // 新しい世代を発行して通話スレッドへ伝えてからゲートを開く。
+                    // 接続中・入室前に録れたPCMは世代が合わず捨てられるので、
+                    // 古い音声が入室後に遅れて相手へ届かない。
+                    let epoch = self.mic_gate.begin();
+                    let _ = self.cmd_tx.send(UiCommand::SetAudioEpoch(epoch));
+                    self.mic_gate.open();
                     self.self_speaking = false;
                     self.speaking_peers.clear();
                     self.peers = peers.into_iter().map(|p| (p.peer_id.clone(), p)).collect();
@@ -685,6 +1095,10 @@ impl KotoriApp {
                     self.invite_kind = Some(kind);
                 }
                 UiEvent::Disconnected(reason) => {
+                    // マイク・画面の送信を止める（音量メーターは動き続ける）。
+                    // 世代も進むので、転送途中の分も相手へ届かない。
+                    self.mic_gate.close();
+                    self.screen_gate.close();
                     self.joined = false;
                     self.connecting = false;
                     self.hosting = false;
@@ -763,21 +1177,34 @@ impl KotoriApp {
             if self.audio_io.is_some() {
                 return;
             }
-            let (tx, rx) = channel::<Vec<i16>>();
-            let (level_tx, level_rx) = channel::<f32>();
+            // 上限付きキュー。cpalコールバックは満杯なら捨てるので、
+            // 接続中・未入室の間に古い音声が無制限に溜まることはない。
+            let (tx, rx) = sync_channel::<(u64, Vec<i16>)>(MIC_PCM_QUEUE);
+            let (level_tx, level_rx) = sync_channel::<f32>(MIC_LEVEL_QUEUE);
             self.mic_level_rx = Some(level_rx);
             let cmd_tx = self.cmd_tx.clone();
+            let mic_gate = self.mic_gate.clone();
+            let mic_in_flight = self.mic_in_flight.clone();
             std::thread::spawn(move || {
-                while let Ok(pcm) = rx.recv() {
-                    // 入室前でもメーターが動くようローカルで音量を測る。
-                    // 音声自体は入室中だけ相手へ送られる（未入室時は破棄）。
-                    let _ = level_tx.send(pcm_level(&pcm));
-                    if cmd_tx.send(UiCommand::AudioPcm(pcm)).is_err() {
+                while let Ok((epoch, pcm)) = rx.recv() {
+                    // 入室前でもメーターが動くようローカルで音量を測る
+                    // （満杯なら捨てる。表示は次の通知で追いつく）。
+                    let _ = level_tx.try_send(pcm_level(&pcm));
+                    // 未入室・接続中（ゲートが閉じている／世代が古い）は破棄。
+                    // 入室後に古い音声が遅れて届かないようにする。
+                    if !mic_gate.accepts(epoch) {
+                        continue;
+                    }
+                    if !mic_in_flight.try_acquire() {
+                        continue;
+                    }
+                    if cmd_tx.send(UiCommand::AudioPcm(epoch, pcm)).is_err() {
+                        mic_in_flight.release();
                         break;
                     }
                 }
             });
-            match audio::start(tx, self.playback.clone()) {
+            match audio::start(tx, self.mic_gate.epoch_handle(), self.playback.clone()) {
                 Ok(io) => {
                     if let Some(error) = &io.input_error {
                         self.mic_ok = false;
@@ -830,7 +1257,10 @@ impl KotoriApp {
             capture.set_fps(profile.max_fps);
         }
         if self.sharing {
-            let _ = self.cmd_tx.send(UiCommand::SetSharing(true, profile));
+            let epoch = self.screen_gate.current_epoch();
+            let _ = self
+                .cmd_tx
+                .send(UiCommand::SetSharing(true, profile, epoch));
         }
     }
 
@@ -840,30 +1270,55 @@ impl KotoriApp {
             self.sharing = false;
             self.screen_capture = None;
             self.share_started_at = None;
-            let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile));
+            // 先にゲートを閉じて、転送途中のフレームも届かないようにする。
+            self.screen_gate.close();
+            let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile, 0));
             self.status = "画面共有を止めました".into();
             return;
         }
         // 先に実際にキャプチャを開始し、成功してから「共有中」にする。
         // 失敗したら理由を表示し、共有中表示にはしない。
-        let (tx, rx) = channel::<(Vec<u8>, u32, u32)>();
+        // 上限付きキュー＋最新優先: BGRAは大きいので古いフレームを溜めない。
+        let epoch = self.screen_gate.begin();
+        self.screen_gate.open();
+        let (tx, rx) = sync_channel::<screen::ScreenFrame>(SCREEN_FRAME_QUEUE);
         let cmd_tx = self.cmd_tx.clone();
+        let screen_gate = self.screen_gate.clone();
+        let screen_in_flight = self.screen_in_flight.clone();
         std::thread::spawn(move || {
-            while let Ok((data, w, h)) = rx.recv() {
-                if cmd_tx.send(UiCommand::ScreenBgra(data, w, h)).is_err() {
+            while let Ok(mut frame) = rx.recv() {
+                // 溜まっていたら最新フレームだけ残し、古い分は捨てる。
+                while let Ok(newer) = rx.try_recv() {
+                    frame = newer;
+                }
+                let (epoch, data, w, h) = frame;
+                if !screen_gate.accepts(epoch) {
+                    continue;
+                }
+                if !screen_in_flight.try_acquire() {
+                    continue;
+                }
+                if cmd_tx
+                    .send(UiCommand::ScreenBgra(epoch, data, w, h))
+                    .is_err()
+                {
+                    screen_in_flight.release();
                     break;
                 }
             }
         });
-        match screen::start(tx, profile.max_fps) {
+        match screen::start(tx, profile.max_fps, self.screen_gate.epoch_handle()) {
             Ok(capture) => {
                 self.screen_capture = Some(capture);
                 self.sharing = true;
                 self.share_started_at = Some(std::time::Instant::now());
-                let _ = self.cmd_tx.send(UiCommand::SetSharing(true, profile));
+                let _ = self
+                    .cmd_tx
+                    .send(UiCommand::SetSharing(true, profile, epoch));
                 self.status = "画面共有を開始しました".into();
             }
             Err(e) => {
+                self.screen_gate.close();
                 self.sharing = false;
                 self.screen_capture = None;
                 self.status = format!(
@@ -890,6 +1345,11 @@ impl eframe::App for KotoriApp {
             }
         }
         egui::CentralPanel::default().show(ctx, |ui| {
+            // 既定ウィンドウ高さでは参加者・状態・予備方式が下に切れるため、
+            // 全体を縦スクロール可能にする。
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             ui.heading(egui::RichText::new("🐦 Kotori Call").color(LEAF));
             ui.label(
                 egui::RichText::new("軽くて、静かな、みんなの巣。Kotoriの通話用だよ")
@@ -920,11 +1380,11 @@ impl eframe::App for KotoriApp {
                 }
             });
             ui.label("シグナリングサーバー");
-            ui.text_edit_singleline(&mut self.server_url);
+            ui.add(egui::TextEdit::singleline(&mut self.server_url).desired_width(f32::INFINITY));
             ui.label("ルームコード（友達と共有）");
-            ui.text_edit_singleline(&mut self.room_code);
+            ui.add(egui::TextEdit::singleline(&mut self.room_code).desired_width(f32::INFINITY));
             ui.label("表示名");
-            ui.text_edit_singleline(&mut self.display_name);
+            ui.add(egui::TextEdit::singleline(&mut self.display_name).desired_width(f32::INFINITY));
 
             ui.horizontal(|ui| {
                 if ui
@@ -941,6 +1401,8 @@ impl eframe::App for KotoriApp {
                     self.hosting = true;
                     self.invite_url = Some(PUBLIC_SIGNALING_URL.into());
                     self.invite_kind = Some(InviteKind::Public);
+                    self.mic_gate.close();
+                    self.screen_gate.close();
                     self.connecting = true;
                     self.status = "ログイン不要モードで部屋を作っています…".into();
                     let _ = self.cmd_tx.send(UiCommand::Join {
@@ -957,6 +1419,8 @@ impl eframe::App for KotoriApp {
                     .clicked()
                 {
                     self.status = "接続中…".into();
+                    self.mic_gate.close();
+                    self.screen_gate.close();
                     self.connecting = true;
                     let _ = self.cmd_tx.send(UiCommand::Join {
                         server_url: self.server_url.clone(),
@@ -964,10 +1428,25 @@ impl eframe::App for KotoriApp {
                         display_name: self.display_name.clone(),
                     });
                 }
+                // 接続中も押せる（入室キャンセル）。通話スレッドは入室を
+                // 別タスクで回しているので、接続待ちでも即受け付ける。
+                let leave_label = if self.connecting && !self.joined {
+                    "キャンセル"
+                } else {
+                    "退出"
+                };
                 if ui
-                    .add_enabled(self.joined, egui::Button::new("退出"))
+                    .add_enabled(
+                        self.joined || self.connecting,
+                        egui::Button::new(leave_label),
+                    )
                     .clicked()
                 {
+                    self.mic_gate.close();
+                    self.screen_gate.close();
+                    if self.connecting && !self.joined {
+                        self.status = "接続をキャンセルしています…".into();
+                    }
                     let _ = self.cmd_tx.send(UiCommand::Leave);
                 }
             });
@@ -1203,6 +1682,8 @@ impl eframe::App for KotoriApp {
                     {
                         self.room_code = RoomCode::generate().as_str().to_string();
                         self.hosting = true;
+                        self.mic_gate.close();
+                        self.screen_gate.close();
                         self.connecting = true;
                         self.status = "LANで部屋を作っています…".into();
                         let _ = self.cmd_tx.send(UiCommand::CreateRoom {
@@ -1241,6 +1722,7 @@ impl eframe::App for KotoriApp {
                 });
             ui.separator();
             ui.label(&self.status);
+                });
         });
         // イベントを拾うため定期的に再描画（軽く）
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1248,45 +1730,90 @@ impl eframe::App for KotoriApp {
 }
 
 #[cfg(test)]
-mod font_tests {
+mod tests {
     use super::*;
+
+    /// テスト用の一時フォントツリーを作る（相対パス一覧の空ファイル）。
+    fn font_tree(name: &str, files: &[&str]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "kotori-call-font-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for file in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"").unwrap();
+        }
+        if files.is_empty() {
+            std::fs::create_dir_all(&root).unwrap();
+        }
+        root
+    }
 
     #[test]
     fn picks_yu_gothic_first_when_present() {
-        let dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
-        let picked = first_existing_font(&dirs, JAPANESE_FONT_FILES, |_| true).unwrap();
+        let root = font_tree(
+            "yu",
+            &[
+                "YuGothM.ttc",
+                "meiryo.ttc",
+                "opentype/noto/NotoSansCJK-Regular.ttc",
+            ],
+        );
+        let picked = find_font(std::slice::from_ref(&root), JAPANESE_FONT_FILES).unwrap();
         assert!(picked.ends_with("YuGothM.ttc"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn falls_back_to_meiryo_when_yu_gothic_missing() {
-        let dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
-        let picked = first_existing_font(&dirs, JAPANESE_FONT_FILES, |p| {
-            p.ends_with("meiryo.ttc") || p.ends_with("msgothic.ttc")
-        })
-        .unwrap();
+        let root = font_tree("meiryo", &["meiryo.ttc", "msgothic.ttc"]);
+        let picked = find_font(std::slice::from_ref(&root), JAPANESE_FONT_FILES).unwrap();
         assert!(picked.ends_with("meiryo.ttc"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_noto_cjk_in_linux_subdirectory() {
+        // この環境の配置: /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+        let root = font_tree(
+            "noto",
+            &[
+                "opentype/noto/NotoSansCJK-Regular.ttc",
+                "truetype/ipafont/ipag.ttf",
+            ],
+        );
+        let picked = find_font(std::slice::from_ref(&root), JAPANESE_FONT_FILES).unwrap();
+        assert!(picked.ends_with("NotoSansCJK-Regular.ttc"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_ipa_gothic_when_no_noto() {
+        let root = font_tree("ipa", &["truetype/ipafont/ipag.ttf"]);
+        let picked = find_font(std::slice::from_ref(&root), JAPANESE_FONT_FILES).unwrap();
+        assert!(picked.ends_with("ipag.ttf"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_font_wins_over_linux_font_across_dirs() {
+        let linux = font_tree("linux-first", &["opentype/noto/NotoSansCJK-Regular.ttc"]);
+        let windows = font_tree("windows-second", &["YuGothR.ttc"]);
+        let picked = find_font(&[linux.clone(), windows.clone()], JAPANESE_FONT_FILES).unwrap();
+        assert!(picked.ends_with("YuGothR.ttc"));
+        let _ = std::fs::remove_dir_all(&linux);
+        let _ = std::fs::remove_dir_all(&windows);
     }
 
     #[test]
     fn returns_none_when_no_japanese_font() {
-        let dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
-        assert!(first_existing_font(&dirs, JAPANESE_FONT_FILES, |_| false).is_none());
+        let root = font_tree("empty", &[]);
+        assert!(find_font(std::slice::from_ref(&root), JAPANESE_FONT_FILES).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn searches_all_dirs_in_order() {
-        let dirs = vec![
-            std::path::PathBuf::from(r"D:\Fonts"),
-            std::path::PathBuf::from(r"C:\Windows\Fonts"),
-        ];
-        let picked = first_existing_font(&dirs, JAPANESE_FONT_FILES, |p| {
-            p.to_string_lossy().contains("Windows") && p.ends_with("YuGothM.ttc")
-        })
-        .unwrap();
-        assert!(picked.to_string_lossy().contains("Windows"));
-        assert!(picked.ends_with("YuGothM.ttc"));
-    }
     #[test]
     fn mic_guidance_includes_reason_and_fix() {
         let text = mic_guidance("マイクが見つかりません");
@@ -1301,5 +1828,112 @@ mod font_tests {
         assert_eq!(pcm_level(&[0; 960]), 0.0);
         assert!(pcm_level(&[16_000; 960]) > 0.5);
         assert!(pcm_level(&[i16::MAX; 960]) <= 1.0);
+    }
+
+    #[test]
+    fn media_gate_drops_pre_join_and_stale_epoch() {
+        let gate = MediaGate::new();
+        // 未入室: どの世代も通さない
+        assert!(!gate.accepts(gate.current_epoch()));
+        // 接続中に録れた分（世代0）は、入室後に届いても捨てる
+        let stale = gate.current_epoch();
+        let epoch = gate.begin();
+        assert!(!gate.accepts(epoch), "open前は通さない");
+        gate.open();
+        assert!(gate.accepts(epoch));
+        assert!(!gate.accepts(stale), "入室前の音声は入室後に届かない");
+        // 退出で閉じると転送途中（同じ世代）も通さない
+        gate.close();
+        assert!(!gate.accepts(epoch));
+        // 再入室は新しい世代だけ通す
+        let epoch2 = gate.begin();
+        gate.open();
+        assert!(gate.accepts(epoch2));
+        assert!(!gate.accepts(epoch));
+    }
+
+    #[test]
+    fn in_flight_limiter_caps_and_releases() {
+        let limiter = InFlightLimiter::new(2);
+        assert!(limiter.try_acquire());
+        assert!(limiter.try_acquire());
+        assert!(!limiter.try_acquire(), "上限を超えたら捨てる");
+        limiter.release();
+        assert!(limiter.try_acquire());
+        limiter.release();
+        limiter.release();
+        limiter.release(); // 余分なreleaseでも壊れない
+        assert!(limiter.try_acquire());
+    }
+
+    fn err_outcome(message: &str) -> JoinOutcome {
+        JoinOutcome {
+            result: Err(message.to_string()),
+            invite: None,
+            embedded: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn join_manager_reaps_active_outcome() {
+        let mut joins = JoinManager::new();
+        assert!(joins.start_with(|| tokio::spawn(async { err_outcome("done") })));
+        assert!(joins.is_connecting());
+        // 接続中の二重開始は spawn 自体しない
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawned_clone = spawned.clone();
+        assert!(!joins.start_with(move || {
+            spawned_clone.store(true, Ordering::SeqCst);
+            tokio::spawn(async { err_outcome("dup") })
+        }));
+        assert!(!spawned.load(Ordering::SeqCst));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (active, orphaned) = joins.reap_finished().await;
+        assert!(orphaned.is_empty());
+        match active {
+            Some(Ok(outcome)) => assert_eq!(outcome.result.err().unwrap(), "done"),
+            _ => panic!("active outcome が返るはず"),
+        }
+        assert!(!joins.has_pending());
+    }
+
+    #[tokio::test]
+    async fn join_manager_cancel_keeps_task_as_orphan_until_done() {
+        let mut joins = JoinManager::new();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(joins.start_with(|| {
+            tokio::spawn(async move {
+                // 入室処理が長引いている状態を再現する
+                let _ = release_rx.await;
+                err_outcome("joined-late")
+            })
+        }));
+        // 接続中にキャンセル: 即座に接続中ではなくなる（再入室可能）
+        assert!(joins.cancel_active());
+        assert!(!joins.is_connecting());
+        assert!(joins.has_pending(), "孤児は完了まで見届ける");
+        // キャンセル後すぐ新しい入室を開始できる
+        assert!(joins.start_with(|| tokio::spawn(async { err_outcome("second") })));
+        // 先にキャンセルした入室が後から成功しても、孤児として回収され
+        // 呼び側で即退出させられる（幽霊入室しない）
+        let _ = release_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (active, orphaned) = joins.reap_finished().await;
+        assert_eq!(orphaned.len(), 1);
+        assert_eq!(orphaned[0].result.as_ref().err().unwrap(), "joined-late");
+        match active {
+            Some(Ok(outcome)) => assert_eq!(outcome.result.err().unwrap(), "second"),
+            _ => panic!("active outcome が返るはず"),
+        }
+        assert!(!joins.has_pending());
+    }
+
+    #[tokio::test]
+    async fn join_manager_cancel_without_active_is_noop() {
+        let mut joins = JoinManager::new();
+        assert!(!joins.cancel_active());
+        let (active, orphaned) = joins.reap_finished().await;
+        assert!(active.is_none());
+        assert!(orphaned.is_empty());
     }
 }

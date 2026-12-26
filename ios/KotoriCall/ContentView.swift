@@ -77,7 +77,7 @@ struct ContentView: View {
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
 
-                if model.isConnecting {
+                if model.isConnecting || model.isLeaving {
                     HStack(spacing: 8) {
                         ProgressView()
                         Text(model.statusText)
@@ -116,6 +116,11 @@ struct ContentView: View {
                     .foregroundColor(KotoriTheme.muted)
                 Text(model.roomCode)
                     .font(.system(size: 40, weight: .bold, design: .monospaced))
+                    // 20文字コードが画面幅（Split View 等）から溢れないよう
+                    // 1行のまま縮小して収める。
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.3)
+                    .frame(maxWidth: .infinity)
                     .textSelection(.enabled)
                 Button {
                     model.copyInvite()

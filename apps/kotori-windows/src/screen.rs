@@ -2,8 +2,33 @@
 //! プロファイルの fps（最大60）で間引いて BGRA フレームを送る。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+
+/// 画面フレーム1枚（取得時点の共有セッション世代, BGRA, 幅, 高さ）。
+/// 世代が合わないフレームは受け側で捨てる（退出前の画面が再入室後に
+/// 遅れて届かないため）。
+pub type ScreenFrame = (u64, Vec<u8>, u32, u32);
+
+/// フレームを上限付きキューへブロックせず渡した結果。
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "screen"), allow(dead_code))]
+pub enum OfferResult {
+    Queued,
+    /// キュー満杯。BGRAは大きいので古いフレームを溜めず、この分を捨てる。
+    DroppedFull,
+    /// 受け側が閉じている（共有終了）。キャプチャを止める合図。
+    Disconnected,
+}
+
+#[cfg_attr(not(feature = "screen"), allow(dead_code))]
+pub fn offer_frame(tx: &SyncSender<ScreenFrame>, frame: ScreenFrame) -> OfferResult {
+    match tx.try_send(frame) {
+        Ok(()) => OfferResult::Queued,
+        Err(TrySendError::Full(_)) => OfferResult::DroppedFull,
+        Err(TrySendError::Disconnected(_)) => OfferResult::Disconnected,
+    }
+}
 #[cfg(feature = "screen")]
 use std::time::{Duration, Instant};
 
@@ -35,7 +60,11 @@ impl Drop for ScreenCapture {
 }
 
 #[cfg(feature = "screen")]
-pub fn start(tx: Sender<(Vec<u8>, u32, u32)>, fps: u32) -> Result<ScreenCapture, String> {
+pub fn start(
+    tx: SyncSender<ScreenFrame>,
+    fps: u32,
+    epoch: Arc<AtomicU64>,
+) -> Result<ScreenCapture, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let fps = Arc::new(AtomicU32::new(fps.clamp(1, 60)));
     let frames_sent = Arc::new(AtomicU64::new(0));
@@ -94,10 +123,15 @@ pub fn start(tx: Sender<(Vec<u8>, u32, u32)>, fps: u32) -> Result<ScreenCapture,
                         }
                         out
                     };
-                    if tx.send((packed, width, height)).is_err() {
-                        break;
+                    // 上限付きキューへ try_send。満杯ならこのフレームを捨てて
+                    // 次の新しいフレームを待つ（古いBGRAを溜め込まない）。
+                    match offer_frame(&tx, (epoch.load(Ordering::SeqCst), packed, width, height)) {
+                        OfferResult::Queued => {
+                            frames_thread.fetch_add(1, Ordering::Relaxed);
+                        }
+                        OfferResult::DroppedFull => {}
+                        OfferResult::Disconnected => break,
                     }
-                    frames_thread.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(2));
@@ -124,6 +158,32 @@ pub fn start(tx: Sender<(Vec<u8>, u32, u32)>, fps: u32) -> Result<ScreenCapture,
 }
 
 #[cfg(not(feature = "screen"))]
-pub fn start(_tx: Sender<(Vec<u8>, u32, u32)>, _fps: u32) -> Result<ScreenCapture, String> {
+pub fn start(
+    _tx: SyncSender<ScreenFrame>,
+    _fps: u32,
+    _epoch: Arc<AtomicU64>,
+) -> Result<ScreenCapture, String> {
     Err("画面キャプチャは screen feature 有効時のみ使えます".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offer_frame_drops_when_queue_full() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ScreenFrame>(1);
+        assert_eq!(offer_frame(&tx, (1, vec![0; 4], 1, 1)), OfferResult::Queued);
+        // 満杯ではブロックせず捨てる
+        assert_eq!(
+            offer_frame(&tx, (1, vec![1; 4], 1, 1)),
+            OfferResult::DroppedFull
+        );
+        assert_eq!(rx.recv().unwrap().1, vec![0; 4]);
+        drop(rx);
+        assert_eq!(
+            offer_frame(&tx, (1, vec![2; 4], 1, 1)),
+            OfferResult::Disconnected
+        );
+    }
 }

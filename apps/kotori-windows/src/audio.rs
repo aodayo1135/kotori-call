@@ -3,7 +3,15 @@
 //! 内部形式は 48kHz モノラル i16 に統一し、デバイス形式との変換はここで行う。
 
 use std::collections::VecDeque;
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
+
+/// 上限付きキューへブロックせず送る。満杯なら古い音声を溜め込まず、
+/// 新しい分を捨てる（cpal コールバックを止めないため）。
+/// 送れたら true、満杯・切断で捨てたら false。
+pub fn try_send_drop<T>(tx: &SyncSender<T>, value: T) -> bool {
+    tx.try_send(value).is_ok()
+}
 
 /// インターリーブされた多チャンネル PCM を 48kHz モノラルへ変換する。
 pub fn to_mono_48k(samples: &[f32], channels: usize, sample_rate: u32) -> Vec<i16> {
@@ -74,7 +82,7 @@ pub fn push_playback(buffer: &PlaybackBuffer, pcm: &[i16]) {
 mod device {
     use super::*;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use std::sync::mpsc::Sender;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     pub struct AudioIo {
         _input: Option<cpal::Stream>,
@@ -87,13 +95,19 @@ mod device {
         pub output_error: Option<String>,
     }
 
-    /// マイク入力を開始し、48kHzモノラルPCMを `tx` へ流す。
-    /// スピーカー出力は `playback` バッファから再生する。
-    pub fn start(tx: Sender<Vec<i16>>, playback: PlaybackBuffer) -> Result<AudioIo, String> {
+    /// マイク入力を開始し、48kHzモノラルPCMを上限付き `tx` へ流す。
+    /// 各PCMには取得時点のセッション世代（`epoch`）を付ける。入室前に
+    /// 録れた音声が入室後に遅れて相手へ届かないよう、受け側で世代が
+    /// 合わない分を捨てるため。スピーカー出力は `playback` から再生する。
+    pub fn start(
+        tx: SyncSender<(u64, Vec<i16>)>,
+        epoch: Arc<AtomicU64>,
+        playback: PlaybackBuffer,
+    ) -> Result<AudioIo, String> {
         let host = cpal::default_host();
         // マイク/スピーカーの失敗は握りつぶさず、理由をUIへ返す
         // （権限が無いのに「入室できたが声が届かない」状態にしない）。
-        let (input, input_name, input_error) = match start_input(&host, tx) {
+        let (input, input_name, input_error) = match start_input(&host, tx, epoch) {
             Ok((stream, name)) => (Some(stream), Some(name), None),
             Err(e) => (None, None, Some(e)),
         };
@@ -119,7 +133,8 @@ mod device {
 
     fn start_input(
         host: &cpal::Host,
-        tx: Sender<Vec<i16>>,
+        tx: SyncSender<(u64, Vec<i16>)>,
+        epoch: Arc<AtomicU64>,
     ) -> Result<(cpal::Stream, String), String> {
         let device = host
             .default_input_device()
@@ -134,7 +149,9 @@ mod device {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 &stream_config,
                 move |data: &[f32], _| {
-                    let _ = tx.send(to_mono_48k(data, channels, rate));
+                    // コールバックは絶対にブロックしない。キューが満杯なら捨てる。
+                    let epoch = epoch.load(Ordering::SeqCst);
+                    try_send_drop(&tx, (epoch, to_mono_48k(data, channels, rate)));
                 },
                 err_fn,
                 None,
@@ -142,8 +159,9 @@ mod device {
             cpal::SampleFormat::I16 => device.build_input_stream(
                 &stream_config,
                 move |data: &[i16], _| {
+                    let epoch = epoch.load(Ordering::SeqCst);
                     let f: Vec<f32> = data.iter().map(|s| *s as f32 / i16::MAX as f32).collect();
-                    let _ = tx.send(to_mono_48k(&f, channels, rate));
+                    try_send_drop(&tx, (epoch, to_mono_48k(&f, channels, rate)));
                 },
                 err_fn,
                 None,
@@ -233,6 +251,19 @@ mod tests {
         let mono = to_mono_48k(&stereo, 2, 44_100);
         assert_eq!(mono.len(), 4800);
         assert!(mono.iter().all(|s| (*s as i32 - 16_383).abs() < 10));
+    }
+
+    #[test]
+    fn try_send_drop_discards_when_queue_full() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(2);
+        assert!(try_send_drop(&tx, vec![1]));
+        assert!(try_send_drop(&tx, vec![2]));
+        // 満杯ではブロックせず捨てる（古い音声を無制限に溜めない）
+        assert!(!try_send_drop(&tx, vec![3]));
+        assert_eq!(rx.recv().unwrap(), vec![1]);
+        assert!(try_send_drop(&tx, vec![4]));
+        drop(rx);
+        assert!(!try_send_drop(&tx, vec![5]));
     }
 
     #[test]

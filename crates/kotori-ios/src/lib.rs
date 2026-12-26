@@ -37,6 +37,10 @@ const MIN_SCREEN_INTERVAL: Duration = Duration::from_millis(16);
 
 /// イベント受信タスクと C ABI 関数で共有する状態。
 struct Shared {
+    /// 通話の世代番号。join / leave のたびに進む。古い世代の
+    /// event_loop が遅れて届いたイベント（特に Disconnected）で
+    /// 再入室後の状態を上書きしないための照合用。reset では戻さない。
+    generation: u64,
     /// 接続中・接続失敗・切断などの一言。入室中は空かエラー文。
     note: String,
     joined: bool,
@@ -58,6 +62,7 @@ struct Shared {
 impl Shared {
     const fn new() -> Self {
         Self {
+            generation: 0,
             note: String::new(),
             joined: false,
             self_id: String::new(),
@@ -74,6 +79,7 @@ impl Shared {
         }
     }
 
+    /// 表示・接続状態を初期化する。世代番号は照合用なので保持する。
     fn reset(&mut self, note: &str) {
         self.note = note.to_string();
         self.joined = false;
@@ -173,6 +179,10 @@ struct CallState {
 
 static CALL: Mutex<Option<CallState>> = Mutex::new(None);
 static JOINING: AtomicBool = AtomicBool::new(false);
+/// join / leave 全体を直列化するロック。退出完了前に再入室すると
+/// 古い leave の teardown が新しい通話を殺すため、片方が終わるまで
+/// もう片方は待つ（Swift 側でも退出中は入室ボタンを止める）。
+static LIFECYCLE: Mutex<()> = Mutex::new(());
 
 fn lock_shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -180,6 +190,18 @@ fn lock_shared() -> MutexGuard<'static, Shared> {
 
 fn lock_call() -> MutexGuard<'static, Option<CallState>> {
     CALL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_lifecycle() -> MutexGuard<'static, ()> {
+    LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 世代が現行と一致するときだけ共有状態を返す。照合と反映を同じ
+/// ロック区間で行うことで、確認後に再入室が割り込む隙をなくす。
+/// 古い世代なら None（呼び出し側はイベントループを終了する）。
+fn lock_shared_current(generation: u64) -> Option<MutexGuard<'static, Shared>> {
+    let shared = lock_shared();
+    (shared.generation == generation).then_some(shared)
 }
 
 /// 既存の通話があれば退出してランタイムを止める（最大300ms待つ）。
@@ -192,14 +214,18 @@ fn teardown_call() {
 }
 
 /// 受信イベントを共有状態へ反映するタスク。
-async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>) {
+/// 世代が古くなったら（退出・再入室済み）即終了し、遅れて届いた
+/// Disconnected 等で新しい通話の状態を reset しない。
+async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>, generation: u64) {
     // 共有者が複数いてもデコードが混ざらないようピアごとに持つ。
     // 表示は最新フレーム1枚だけ（最後に届いた相手の画面）。
     let mut decoders: HashMap<PeerId, H264Decoder> = HashMap::new();
     while let Some(event) = events.recv().await {
         match event {
             CallEvent::Joined { peer_id, peers } => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 shared.joined = true;
                 shared.self_id = peer_id;
                 shared.peers = peers;
@@ -210,20 +236,26 @@ async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>)
                 shared.note.clear();
             }
             CallEvent::PeerJoined(peer) => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 if !shared.peers.iter().any(|p| p.peer_id == peer.peer_id) {
                     shared.peers.push(peer);
                 }
             }
             CallEvent::PeerLeft(peer_id) => {
                 decoders.remove(&peer_id);
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 shared.peers.retain(|p| p.peer_id != peer_id);
                 shared.connected.retain(|id| id != &peer_id);
                 shared.speaking.retain(|id| id != &peer_id);
             }
             CallEvent::PeerState(peer) => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 if peer.muted {
                     shared.speaking.retain(|id| id != &peer.peer_id);
                 }
@@ -235,11 +267,15 @@ async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>)
                 }
             }
             CallEvent::SelfSpeaking(speaking) => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 shared.self_speaking = speaking && !shared.muted;
             }
             CallEvent::PeerSpeaking { peer_id, speaking } => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 if speaking {
                     if !shared.speaking.contains(&peer_id) {
                         shared.speaking.push(peer_id);
@@ -249,7 +285,10 @@ async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>)
                 }
             }
             CallEvent::RemoteAudio { pcm, .. } => {
-                lock_shared().push_audio(&pcm);
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.push_audio(&pcm);
             }
             CallEvent::RemoteVideo { from, annexb } => {
                 let decoder = match decoders.entry(from) {
@@ -260,24 +299,39 @@ async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>)
                     },
                 };
                 if let Some((width, height, rgba)) = decoder.decode_rgba(&annexb) {
-                    let mut shared = lock_shared();
+                    let Some(mut shared) = lock_shared_current(generation) else {
+                        break;
+                    };
                     shared.video = Some((width, height, rgba));
                 }
             }
             CallEvent::PeerConnected(peer_id) => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 if !shared.connected.contains(&peer_id) {
                     shared.connected.push(peer_id);
                 }
             }
             CallEvent::Error(message) => {
-                lock_shared().note = format!("エラー: {message}");
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.note = format!("エラー: {message}");
             }
             CallEvent::SelfLevel(level) => {
-                lock_shared().self_level = level;
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.self_level = level;
             }
-            CallEvent::Reconnecting { attempt, delay_secs } => {
-                let mut shared = lock_shared();
+            CallEvent::Reconnecting {
+                attempt,
+                delay_secs,
+            } => {
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 shared.self_speaking = false;
                 shared.self_level = 0.0;
                 shared.connected.clear();
@@ -286,15 +340,25 @@ async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>)
                 );
             }
             CallEvent::Disconnected => {
-                lock_shared().reset("切断されました");
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.reset("切断されました");
             }
         }
     }
 }
 
+/// LIFECYCLE ロック保持中に呼ぶこと（join / leave の直列化）。
 fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> bool {
     teardown_call();
-    lock_shared().reset("接続中…");
+    // 世代を進めて旧 event_loop を無効化してから状態を初期化する。
+    let generation = {
+        let mut shared = lock_shared();
+        shared.generation += 1;
+        shared.reset("接続中…");
+        shared.generation
+    };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -332,7 +396,7 @@ fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> 
     // CallHandle のコマンド用ハンドルは保持したまま、イベント受信だけ取り出す。
     let (_dummy_tx, dummy_rx) = tokio::sync::mpsc::unbounded_channel::<CallEvent>();
     let events = std::mem::replace(&mut handle.events, dummy_rx);
-    runtime.spawn(event_loop(events));
+    runtime.spawn(event_loop(events, generation));
 
     *lock_call() = Some(CallState { runtime, handle });
     true
@@ -394,6 +458,8 @@ pub unsafe extern "C" fn kotori_join_room(
     if JOINING.swap(true, Ordering::SeqCst) {
         return false; // 接続処理中
     }
+    // 退出処理中なら完了まで待ってから入る（古い退出に殺されない）。
+    let _lifecycle = lock_lifecycle();
     let ok = join_room_blocking(&server_url, &room_code, &display_name);
     JOINING.store(false, Ordering::SeqCst);
     ok
@@ -402,6 +468,10 @@ pub unsafe extern "C" fn kotori_join_room(
 /// 部屋から出る。ランタイム終了を少し待つのでバックグラウンド推奨。
 #[no_mangle]
 pub extern "C" fn kotori_leave_room() {
+    // 入室処理中なら完了まで待ってから出る。再入室側もこのロックで待つ。
+    let _lifecycle = lock_lifecycle();
+    // 先に世代を進め、退出に伴う Disconnected 等の遅延イベントを無効化する。
+    lock_shared().generation += 1;
     teardown_call();
     lock_shared().reset("退出しました");
 }
@@ -664,6 +734,33 @@ mod tests {
     }
 
     #[test]
+    fn stale_generation_disconnected_does_not_reset_rejoined_state() {
+        // 再入室後（世代42・入室中）に旧世代の Disconnected が遅れて
+        // 届いても状態を reset しない。現行世代の切断は従来どおり効く。
+        {
+            let mut shared = lock_shared();
+            shared.generation = 42;
+            shared.joined = true;
+            shared.note.clear();
+        }
+        let runtime = Runtime::new().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(CallEvent::Disconnected).unwrap();
+        drop(tx);
+        runtime.block_on(event_loop(rx, 41));
+        assert!(lock_shared().joined, "旧世代の切断で再入室後の状態が消えた");
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(CallEvent::Disconnected).unwrap();
+        drop(tx);
+        runtime.block_on(event_loop(rx, 42));
+        let mut shared = lock_shared();
+        assert!(!shared.joined);
+        assert_eq!(shared.generation, 42, "reset で世代が戻ってはいけない");
+        shared.reset("未接続");
+    }
+
+    #[test]
     fn c_abi_strings_roundtrip_and_free() {
         unsafe {
             let version = kotori_version();
@@ -675,7 +772,7 @@ mod tests {
             let code = kotori_generate_room_code();
             assert!(!code.is_null());
             let code_text = CStr::from_ptr(code).to_str().unwrap().to_owned();
-            assert_eq!(code_text.len(), 6);
+            assert_eq!(code_text.len(), 20);
             assert!(RoomCode::parse(&code_text).is_ok());
             kotori_free_string(code);
 
