@@ -44,7 +44,7 @@
   <section class="card" id="lobby">
     <p>ここは、あなたの巣。友達と軽く話そう。ログインもインストールもいらないよ。</p>
     <label for="name">表示名</label>
-    <input id="name" maxlength="32" placeholder="あお" autocomplete="nickname">
+    <input id="name" maxlength="32" value="テスト" placeholder="テスト" autocomplete="nickname">
     <div class="row"><button class="primary" id="create">🐦 部屋を作る</button></div>
     <label for="invite">招待文をもらった人はここに貼ってね</label>
     <textarea id="invite" rows="3" placeholder="Kotori Callで話そう🐦 サーバー: mqtts://… ルームコード: …"></textarea>
@@ -626,8 +626,6 @@ if(params.get("code")){
   $("invite").value=`Kotori Callで話そう🐦 サーバー: ${PUBLIC_URL} ルームコード: ${params.get("code")}`;
   notice("招待リンクだよ。表示名を入れて「部屋に入る」を押してね");
 }
-$("name").value=localStorage.getItem("kotori-name")||"";
-$("name").addEventListener("change",()=>localStorage.setItem("kotori-name",$("name").value.trim()));
 </script>
 </body>
 </html>
