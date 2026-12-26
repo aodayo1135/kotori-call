@@ -473,7 +473,8 @@ enum UiEvent {
     SelfSpeaking(bool),
     SelfLevel(f32),
     PeerSpeaking(String, bool),
-    RemoteVideo(u32, u32, Vec<u8>),
+    /// 相手の画面（送信者の peer_id, 幅, 高さ, RGBA）。送信者ごとに分ける。
+    RemoteVideo(String, u32, u32, Vec<u8>),
     Status(String),
     /// 友達に伝える接続先（ws://<このPCのIP>:8080/ws）と、その種類。
     InviteUrl(String, InviteKind),
@@ -533,8 +534,21 @@ struct KotoriApp {
     #[cfg(feature = "audio")]
     audio_io: Option<audio::AudioIo>,
     screen_capture: Option<screen::ScreenCapture>,
-    remote_texture: Option<egui::TextureHandle>,
-    remote_frame: Option<(u32, u32, Vec<u8>)>,
+    /// 選択できるモニタと、共有対象の index。
+    displays: Vec<screen::DisplayInfo>,
+    selected_display: usize,
+    /// 静止画面の再送要求（新規ピア接続時に通話スレッドが立て、
+    /// キャプチャスレッドが保持フレームを送り直す）。
+    screen_resend: Arc<AtomicBool>,
+    /// 相手の画面テクスチャ（送信者ごと。2人同時共有でも混線しない）。
+    remote_textures: BTreeMap<String, egui::TextureHandle>,
+    /// デコード済みで未描画の相手画面（送信者ごと）。
+    remote_frames: BTreeMap<String, (u32, u32, Vec<u8>)>,
+    /// 音声状態の前回表示分（デバイス切替・復帰を検知して表示を更新する）。
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+    audio_status_cache: Option<audio::AudioStatus>,
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+    audio_checked_at: Option<std::time::Instant>,
     /// 相手の画面フレームを最後に受け取った時刻（受信中は再描画を速くする）。
     last_remote_frame_at: Option<std::time::Instant>,
     /// 日本語フォントが全滅した時の警告（画面上部に出す）。
@@ -551,12 +565,14 @@ impl Default for KotoriApp {
         let playback = audio::new_playback_buffer();
         let mic_in_flight = InFlightLimiter::new(MIC_IN_FLIGHT);
         let screen_in_flight = InFlightLimiter::new(SCREEN_IN_FLIGHT);
+        let screen_resend = Arc::new(AtomicBool::new(false));
         spawn_call_thread(
             cmd_rx,
             event_tx,
             playback.clone(),
             mic_in_flight.clone(),
             screen_in_flight.clone(),
+            screen_resend.clone(),
         );
         Self {
             server_url: PUBLIC_SIGNALING_URL.into(),
@@ -598,8 +614,13 @@ impl Default for KotoriApp {
             #[cfg(feature = "audio")]
             audio_io: None,
             screen_capture: None,
-            remote_texture: None,
-            remote_frame: None,
+            displays: screen::list_displays(),
+            selected_display: 0,
+            screen_resend,
+            remote_textures: BTreeMap::new(),
+            remote_frames: BTreeMap::new(),
+            audio_status_cache: None,
+            audio_checked_at: None,
             last_remote_frame_at: None,
             font_warning: None,
             name_error: None,
@@ -833,6 +854,20 @@ impl JoinManager {
     }
 }
 
+/// キーフレームを強制するためのプロファイル変種。
+///
+/// kotori-client にはキーフレーム要求 API が無いため、ビットレートを
+/// 1bps だけ変えたプロファイルを `set_sharing` へ渡してエンコーダを
+/// 再生成させ、次のフレームを IDR（キーフレーム）にさせる。
+/// 画質・fps への影響は無い。crates 側に request_keyframe が
+/// 追加されたらそちらへ置き換えること。
+fn keyframe_variant_profile(profile: ScreenShareProfile, variant: bool) -> ScreenShareProfile {
+    ScreenShareProfile {
+        max_bitrate_bps: profile.max_bitrate_bps + u32::from(variant),
+        ..profile
+    }
+}
+
 /// 通話スレッド: tokio ランタイムで kotori-client を回す。
 fn spawn_call_thread(
     cmd_rx: Receiver<UiCommand>,
@@ -841,6 +876,7 @@ fn spawn_call_thread(
     playback: audio::PlaybackBuffer,
     mic_in_flight: Arc<InFlightLimiter>,
     screen_in_flight: Arc<InFlightLimiter>,
+    screen_resend: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -856,7 +892,13 @@ fn spawn_call_thread(
             // （接続中・退出前に録れた音声/画面が遅れて届かないため）。
             let mut audio_epoch: Option<u64> = None;
             let mut screen_epoch: Option<u64> = None;
-            let mut decoder = kotori_client::media::H264Decoder::new().ok();
+            // 共有中プロファイルと世代（新規ピア接続時のキーフレーム強制用）。
+            let mut sharing_state: Option<(ScreenShareProfile, u64)> = None;
+            let mut keyframe_variant = false;
+            // 送信者ごとのデコーダ。1つを共有すると2人同時共有で
+            // 互いの P フレームを参照して映像が混線・崩壊する。
+            let mut decoders: BTreeMap<String, kotori_client::media::H264Decoder> =
+                BTreeMap::new();
             // std mpsc を tokio 側で受けるための橋渡し
             let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel();
             std::thread::spawn(move || {
@@ -874,6 +916,8 @@ fn spawn_call_thread(
                                 if handle.is_none() && !joins.is_connecting() {
                                     audio_epoch = None;
                                     screen_epoch = None;
+                                    sharing_state = None;
+                                    decoders.clear();
                                     // 入室は別タスク。await 中も select が回るので
                                     // 接続中に退出（キャンセル）を受け付けられる。
                                     joins.start_with(|| {
@@ -897,6 +941,8 @@ fn spawn_call_thread(
                                 if handle.is_none() && !joins.is_connecting() {
                                     audio_epoch = None;
                                     screen_epoch = None;
+                                    sharing_state = None;
+                                    decoders.clear();
                                     let embedded = embedded_server.take();
                                     joins.start_with(|| {
                                         tokio::spawn(async move {
@@ -947,6 +993,8 @@ fn spawn_call_thread(
                             Some(UiCommand::Leave) => {
                                 audio_epoch = None;
                                 screen_epoch = None;
+                                sharing_state = None;
+                                decoders.clear();
                                 if let Some(h) = handle.take() { h.leave(); }
                                 // 接続中なら入室をキャンセル扱いにし、UIは即
                                 // 切断表示へ戻す。入室が後から成功しても
@@ -968,7 +1016,31 @@ fn spawn_call_thread(
                                 } else {
                                     None
                                 };
-                                if let Some(h) = &handle { h.set_sharing(s, profile); }
+                                if s && handle.is_some() {
+                                    // 共有開始・モニタ切替（世代変更）では
+                                    // エンコーダを再生成して最初のフレームを
+                                    // キーフレームにする（途中参加者・解像度
+                                    // 変更でもすぐ映る）。fps変更は同世代なので
+                                    // ここでは切り替えない。
+                                    let restarted = sharing_state
+                                        .map(|(_, prev_epoch)| prev_epoch != epoch)
+                                        .unwrap_or(true);
+                                    if restarted {
+                                        keyframe_variant = !keyframe_variant;
+                                    }
+                                    sharing_state = Some((profile, epoch));
+                                    if let Some(h) = &handle {
+                                        h.set_sharing(
+                                            true,
+                                            keyframe_variant_profile(profile, keyframe_variant),
+                                        );
+                                    }
+                                } else {
+                                    if !s {
+                                        sharing_state = None;
+                                    }
+                                    if let Some(h) = &handle { h.set_sharing(s, profile); }
+                                }
                             }
                             Some(UiCommand::AudioPcm(epoch, pcm)) => {
                                 mic_in_flight.release();
@@ -1045,6 +1117,7 @@ fn spawn_call_thread(
                                 let _ = event_tx.send(UiEvent::PeerJoined(peer));
                             }
                             Some(CallEvent::PeerLeft(id)) => {
+                                decoders.remove(&id);
                                 let _ = event_tx.send(UiEvent::PeerLeft(id));
                             }
                             Some(CallEvent::PeerState(peer)) => {
@@ -1067,15 +1140,38 @@ fn spawn_call_thread(
                             Some(CallEvent::RemoteAudio { pcm, .. }) => {
                                 audio::push_playback(&playback, &pcm);
                             }
-                            Some(CallEvent::RemoteVideo { annexb, .. }) => {
-                                if let Some(dec) = decoder.as_mut() {
+                            Some(CallEvent::RemoteVideo { from, annexb }) => {
+                                // 送信者専用のデコーダで復号する。
+                                if !decoders.contains_key(&from) {
+                                    if let Ok(dec) =
+                                        kotori_client::media::H264Decoder::new()
+                                    {
+                                        decoders.insert(from.clone(), dec);
+                                    }
+                                }
+                                if let Some(dec) = decoders.get_mut(&from) {
                                     if let Some((w, h, rgba)) = dec.decode_rgba(&annexb) {
-                                        let _ = event_tx.send(UiEvent::RemoteVideo(w, h, rgba));
+                                        let _ = event_tx
+                                            .send(UiEvent::RemoteVideo(from, w, h, rgba));
                                     }
                                 }
                             }
                             Some(CallEvent::PeerConnected(_)) => {
                                 let _ = event_tx.send(UiEvent::Status("通話接続できました".into()));
+                                // 新しくつながった相手へ静止画面も届くよう、
+                                // キーフレームを強制し、保持フレームを
+                                // 送り直させる（画面が止まっていると
+                                // キャプチャ側から新規フレームが来ないため）。
+                                if let (Some((profile, _)), Some(h)) =
+                                    (sharing_state, &handle)
+                                {
+                                    keyframe_variant = !keyframe_variant;
+                                    h.set_sharing(
+                                        true,
+                                        keyframe_variant_profile(profile, keyframe_variant),
+                                    );
+                                    screen_resend.store(true, Ordering::SeqCst);
+                                }
                             }
                             Some(CallEvent::Error(e)) => {
                                 let _ = event_tx.send(UiEvent::Status(e));
@@ -1084,9 +1180,13 @@ fn spawn_call_thread(
                                 handle = None;
                                 audio_epoch = None;
                                 screen_epoch = None;
+                                sharing_state = None;
+                                decoders.clear();
                                 let _ = event_tx.send(UiEvent::Disconnected(None));
                             }
                             Some(CallEvent::Joined { peers, .. }) => {
+                                // 再入室では peer_id が変わるのでデコーダも作り直す
+                                decoders.clear();
                                 // 自動再接続で再入室したとき参加者一覧を更新する
                                 let _ = event_tx.send(UiEvent::Joined(peers));
                             }
@@ -1095,6 +1195,8 @@ fn spawn_call_thread(
                                 if handle.take().is_some() {
                                     audio_epoch = None;
                                     screen_epoch = None;
+                                    sharing_state = None;
+                                    decoders.clear();
                                     let _ = event_tx.send(UiEvent::Disconnected(None));
                                 }
                             }
@@ -1129,6 +1231,9 @@ impl KotoriApp {
                     self.self_speaking = false;
                     self.speaking_peers.clear();
                     self.peers = peers.into_iter().map(|p| (p.peer_id.clone(), p)).collect();
+                    // 再入室では peer_id が変わるため前の画面は捨てる
+                    self.remote_textures.clear();
+                    self.remote_frames.clear();
                     self.status = format!("部屋 {} に入室しました", self.room_code);
                     self.start_audio();
                 }
@@ -1138,6 +1243,8 @@ impl KotoriApp {
                 }
                 UiEvent::PeerLeft(id) => {
                     self.speaking_peers.remove(&id);
+                    self.remote_textures.remove(&id);
+                    self.remote_frames.remove(&id);
                     if let Some(peer) = self.peers.remove(&id) {
                         self.status = format!("{} が退出しました", peer.display_name);
                     }
@@ -1145,6 +1252,11 @@ impl KotoriApp {
                 UiEvent::PeerState(peer) => {
                     if peer.muted {
                         self.speaking_peers.remove(&peer.peer_id);
+                    }
+                    if !peer.sharing {
+                        // 共有を止めた相手の画面は残さない
+                        self.remote_textures.remove(&peer.peer_id);
+                        self.remote_frames.remove(&peer.peer_id);
                     }
                     self.peers.insert(peer.peer_id.clone(), peer);
                 }
@@ -1161,8 +1273,8 @@ impl KotoriApp {
                         self.speaking_peers.remove(&id);
                     }
                 }
-                UiEvent::RemoteVideo(w, h, rgba) => {
-                    self.remote_frame = Some((w, h, rgba));
+                UiEvent::RemoteVideo(peer_id, w, h, rgba) => {
+                    self.remote_frames.insert(peer_id, (w, h, rgba));
                     self.last_remote_frame_at = Some(std::time::Instant::now());
                 }
                 UiEvent::Status(s) => self.status = s,
@@ -1188,24 +1300,26 @@ impl KotoriApp {
                     self.self_level = 0.0;
                     self.speaking_peers.clear();
                     // 退出後に前の相手の画面を残さない
-                    self.remote_frame = None;
-                    self.remote_texture = None;
+                    self.remote_frames.clear();
+                    self.remote_textures.clear();
                     self.last_remote_frame_at = None;
                     self.status = reason.unwrap_or_else(|| "切断しました".into());
                 }
             }
             ctx.request_repaint();
         }
-        if let Some((w, h, rgba)) = self.remote_frame.take() {
+        // 送信者ごとにテクスチャを更新する（同時共有でも上書きし合わない）。
+        for (peer_id, (w, h, rgba)) in std::mem::take(&mut self.remote_frames) {
             let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-            match &mut self.remote_texture {
+            match self.remote_textures.get_mut(&peer_id) {
                 Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
                 None => {
-                    self.remote_texture = Some(ctx.load_texture(
-                        "remote-screen",
+                    let texture = ctx.load_texture(
+                        format!("remote-screen-{peer_id}"),
                         image,
                         egui::TextureOptions::LINEAR,
-                    ));
+                    );
+                    self.remote_textures.insert(peer_id, texture);
                 }
             }
         }
@@ -1298,32 +1412,13 @@ impl KotoriApp {
                     }
                 }
             });
-            match audio::start(tx, self.mic_gate.epoch_handle(), self.playback.clone()) {
-                Ok(io) => {
-                    if let Some(error) = &io.input_error {
-                        self.mic_ok = false;
-                        self.mic_status = Some(mic_guidance(error));
-                    } else {
-                        self.mic_ok = true;
-                        self.mic_status = Some(format!(
-                            "🎙 マイクOK（{}）。話すと下のメーターが動くよ",
-                            io.input_name.as_deref().unwrap_or("マイク")
-                        ));
-                    }
-                    if let Some(error) = &io.output_error {
-                        let note = format!("⚠ スピーカーが使えません: {error}");
-                        self.mic_status = Some(match self.mic_status.take() {
-                            Some(prev) => format!("{prev}\n{note}"),
-                            None => note,
-                        });
-                    }
-                    self.audio_io = Some(io);
-                }
-                Err(e) => {
-                    self.mic_ok = false;
-                    self.mic_status = Some(mic_guidance(&e));
-                }
-            }
+            // 監視スレッドがデバイス消失・既定変更を検知して開き直す。
+            // ここでは初回の結果を表示し、以降の変化は
+            // refresh_audio_status が拾って表示を更新する。
+            let io = audio::start(tx, self.mic_gate.epoch_handle(), self.playback.clone());
+            let status = io.status();
+            self.audio_io = Some(io);
+            self.apply_audio_status(status);
         }
         #[cfg(not(feature = "audio"))]
         {
@@ -1332,11 +1427,57 @@ impl KotoriApp {
         }
     }
 
+    /// 音声状態を表示へ反映する（初回・デバイス切替・復帰で共通）。
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+    fn apply_audio_status(&mut self, status: audio::AudioStatus) {
+        if let Some(error) = &status.input_error {
+            self.mic_ok = false;
+            self.mic_status = Some(mic_guidance(error));
+        } else {
+            self.mic_ok = true;
+            self.mic_status = Some(format!(
+                "🎙 マイクOK（{}）。話すと下のメーターが動くよ",
+                status.input_name.as_deref().unwrap_or("マイク")
+            ));
+        }
+        if let Some(error) = &status.output_error {
+            let note = format!("⚠ スピーカーが使えません: {error}");
+            self.mic_status = Some(match self.mic_status.take() {
+                Some(prev) => format!("{prev}\n{note}"),
+                None => note,
+            });
+        }
+        self.audio_status_cache = Some(status);
+    }
+
+    /// デバイス切替・消失・復帰を定期的に確認し、表示を追従させる。
+    fn refresh_audio_status(&mut self) {
+        #[cfg(feature = "audio")]
+        {
+            let due = self
+                .audio_checked_at
+                .map(|at| at.elapsed() >= std::time::Duration::from_millis(500))
+                .unwrap_or(true);
+            if !due {
+                return;
+            }
+            self.audio_checked_at = Some(std::time::Instant::now());
+            if let Some(io) = &self.audio_io {
+                let status = io.status();
+                if self.audio_status_cache.as_ref() != Some(&status) {
+                    self.apply_audio_status(status);
+                }
+            }
+        }
+    }
+
     /// マイクを閉じて開き直す（権限を直した後の再確認用）。
+    /// 通常は監視スレッドが自動で復帰するので、これは最後の手段。
     fn recheck_mic(&mut self) {
         #[cfg(feature = "audio")]
         {
             self.audio_io = None;
+            self.audio_status_cache = None;
         }
         self.start_audio();
     }
@@ -1358,23 +1499,13 @@ impl KotoriApp {
         }
     }
 
-    fn toggle_sharing(&mut self) {
-        let profile = self.controller.profile();
-        if self.sharing {
-            self.sharing = false;
-            self.screen_capture = None;
-            self.share_started_at = None;
-            // 先にゲートを閉じて、転送途中のフレームも届かないようにする。
-            self.screen_gate.close();
-            let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile, 0));
-            self.status = "画面共有を止めました".into();
-            return;
-        }
-        // 先に実際にキャプチャを開始し、成功してから「共有中」にする。
-        // 失敗したら理由を表示し、共有中表示にはしない。
+    /// キャプチャを開始する。成功したら共有世代を返す。
+    /// 失敗したらゲートを閉じた状態で理由を返す（共有中表示にしない）。
+    fn start_capture(&mut self, profile: ScreenShareProfile) -> Result<u64, String> {
         // 上限付きキュー＋最新優先: BGRAは大きいので古いフレームを溜めない。
         let epoch = self.screen_gate.begin();
         self.screen_gate.open();
+        self.screen_resend.store(false, Ordering::SeqCst);
         let (tx, rx) = sync_channel::<screen::ScreenFrame>(SCREEN_FRAME_QUEUE);
         let cmd_tx = self.cmd_tx.clone();
         let screen_gate = self.screen_gate.clone();
@@ -1392,8 +1523,9 @@ impl KotoriApp {
                 if !screen_in_flight.try_acquire() {
                     continue;
                 }
+                // 実際に送る分だけ Arc からコピーする。
                 if cmd_tx
-                    .send(UiCommand::ScreenBgra(epoch, data, w, h))
+                    .send(UiCommand::ScreenBgra(epoch, (*data).clone(), w, h))
                     .is_err()
                 {
                     screen_in_flight.release();
@@ -1401,24 +1533,90 @@ impl KotoriApp {
                 }
             }
         });
-        match screen::start(tx, profile.max_fps, self.screen_gate.epoch_handle()) {
+        match screen::start(screen::CaptureRequest {
+            tx,
+            fps: profile.max_fps,
+            epoch: self.screen_gate.epoch_handle(),
+            display_index: self.selected_display,
+            resend: self.screen_resend.clone(),
+        }) {
             Ok(capture) => {
                 self.screen_capture = Some(capture);
-                self.sharing = true;
                 self.share_started_at = Some(std::time::Instant::now());
+                Ok(epoch)
+            }
+            Err(e) => {
+                self.screen_gate.close();
+                self.screen_capture = None;
+                Err(e)
+            }
+        }
+    }
+
+    fn toggle_sharing(&mut self) {
+        let profile = self.controller.profile();
+        if self.sharing {
+            self.sharing = false;
+            self.screen_capture = None;
+            self.share_started_at = None;
+            // 先にゲートを閉じて、転送途中のフレームも届かないようにする。
+            self.screen_gate.close();
+            let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile, 0));
+            self.status = "画面共有を止めました".into();
+            return;
+        }
+        // 先に実際にキャプチャを開始し、成功してから「共有中」にする。
+        match self.start_capture(profile) {
+            Ok(epoch) => {
+                self.sharing = true;
                 let _ = self
                     .cmd_tx
                     .send(UiCommand::SetSharing(true, profile, epoch));
                 self.status = "画面共有を開始しました".into();
             }
             Err(e) => {
-                self.screen_gate.close();
                 self.sharing = false;
-                self.screen_capture = None;
                 self.status = format!(
                     "⚠ 画面共有を開始できませんでした: {e}（他のアプリが画面を使っていないか確認してね）"
                 );
             }
+        }
+    }
+
+    /// 共有するモニタを切り替える。共有中ならキャプチャを開き直し、
+    /// 新しい世代で送り直す（解像度変更に合わせてキーフレームも出る）。
+    fn select_display(&mut self, index: usize) {
+        if index == self.selected_display {
+            return;
+        }
+        self.selected_display = index;
+        if !self.sharing {
+            return;
+        }
+        let profile = self.controller.profile();
+        self.screen_capture = None;
+        self.screen_gate.close();
+        match self.start_capture(profile) {
+            Ok(epoch) => {
+                let _ = self
+                    .cmd_tx
+                    .send(UiCommand::SetSharing(true, profile, epoch));
+                self.status = format!("モニタ{}の共有に切り替えました", index + 1);
+            }
+            Err(e) => {
+                self.sharing = false;
+                self.share_started_at = None;
+                let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile, 0));
+                self.status = format!("⚠ モニタを切り替えられませんでした: {e}");
+            }
+        }
+    }
+
+    /// モニタ一覧を再検出する（抜き差し後など）。
+    fn refresh_displays(&mut self) {
+        self.displays = screen::list_displays();
+        if self.selected_display >= self.displays.len() {
+            self.selected_display = 0;
         }
     }
 }
@@ -1426,6 +1624,7 @@ impl KotoriApp {
 impl eframe::App for KotoriApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.refresh_audio_status();
         if !self.mic_checked_at_start {
             // 起動直後にマイクを実際に開いて確認する（権限なしを入室前に知らせる）
             self.mic_checked_at_start = true;
@@ -1726,6 +1925,33 @@ impl eframe::App for KotoriApp {
                 ui.small("画面共有は部屋に入ってから開始できるよ");
             }
 
+            if self.displays.len() > 1 {
+                let mut clicked_display = None;
+                ui.horizontal(|ui| {
+                    ui.label("共有するモニタ:");
+                    for display in &self.displays {
+                        let label = format!(
+                            "モニタ{} ({}x{})",
+                            display.index + 1,
+                            display.width,
+                            display.height
+                        );
+                        if ui
+                            .selectable_label(self.selected_display == display.index, label)
+                            .clicked()
+                        {
+                            clicked_display = Some(display.index);
+                        }
+                    }
+                    if ui.small_button("再検出").clicked() {
+                        self.refresh_displays();
+                    }
+                });
+                if let Some(index) = clicked_display {
+                    self.select_display(index);
+                }
+            }
+
             ui.horizontal(|ui| {
                 ui.label("画面共有の上限:");
                 if ui.selectable_label(self.fps_cap == 30, "30fps").clicked() {
@@ -1789,12 +2015,24 @@ impl eframe::App for KotoriApp {
                 }
             }
 
-            if let Some(texture) = &self.remote_texture {
-                ui.separator();
-                ui.label("相手の画面");
+            // 共有中の相手ごとに画面を表示する（同時共有でも並んで見える）。
+            // 共有状態が届く前に来たフレームは、状態が届くまで出さない。
+            let mut shown_screen = false;
+            for (peer_id, texture) in &self.remote_textures {
+                let Some(peer) = self.peers.get(peer_id) else {
+                    continue;
+                };
+                if !peer.sharing {
+                    continue;
+                }
+                if !shown_screen {
+                    ui.separator();
+                    shown_screen = true;
+                }
+                ui.label(format!("🖥 {} の画面", peer.display_name));
                 let size = texture.size_vec2();
                 let max_w = ui.available_width();
-                let scale = (max_w / size.x).min(1.0);
+                let scale = (max_w / size.x).clamp(0.0, 1.0);
                 ui.image((texture.id(), size * scale));
             }
 
@@ -1869,7 +2107,7 @@ impl eframe::App for KotoriApp {
         });
         // イベントを拾うため定期的に再描画（軽く）。
         // 相手の画面を受信中だけ約60fps間隔にして、共有映像を滑らかに出す。
-        let remote_frame_active = self.remote_texture.is_some()
+        let remote_frame_active = !self.remote_textures.is_empty()
             && self
                 .last_remote_frame_at
                 .map(|at| at.elapsed() < std::time::Duration::from_secs(2))
@@ -2017,6 +2255,88 @@ mod tests {
         assert_eq!(validate_display_name("   "), None);
         assert_eq!(validate_display_name("　"), None);
         assert_eq!(validate_display_name(" あお "), Some("あお".to_string()));
+    }
+
+    #[test]
+    fn keyframe_variant_profile_only_toggles_bitrate_by_one() {
+        let base = ScreenShareProfile::HD_60;
+        let variant = keyframe_variant_profile(base, true);
+        // エンコーダ再生成の条件（プロファイル不一致）を満たしつつ、
+        // fps・解像度は変えない
+        assert_ne!(variant, base);
+        assert_eq!(variant.max_bitrate_bps, base.max_bitrate_bps + 1);
+        assert_eq!(variant.max_fps, base.max_fps);
+        assert_eq!(variant.max_width, base.max_width);
+        assert_eq!(keyframe_variant_profile(base, false), base);
+    }
+
+    /// Annex B に IDR（キーフレーム、NAL type 5）が含まれるか。
+    fn has_idr(annexb: &[u8]) -> bool {
+        let mut i = 0;
+        while i + 3 < annexb.len() {
+            if annexb[i..i + 3] == [0, 0, 1] {
+                if annexb[i + 3] & 0x1f == 5 {
+                    return true;
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        false
+    }
+
+    fn solid_bgra(w: u32, h: u32, bgr: [u8; 3]) -> Vec<u8> {
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for px in frame.chunks_exact_mut(4) {
+            px.copy_from_slice(&[bgr[0], bgr[1], bgr[2], 255]);
+        }
+        frame
+    }
+
+    #[test]
+    fn recreated_encoder_emits_keyframe_for_static_screen() {
+        // 静止画面＋新規ピア対策の前提: エンコーダ再生成後の最初の
+        // フレームは、同じ絵でもキーフレーム（IDR）になる。
+        let profile = ScreenShareProfile::HD_30;
+        let frame = solid_bgra(320, 240, [30, 120, 200]);
+        let mut enc = kotori_client::media::H264Encoder::new(profile).unwrap();
+        let first = enc.encode_bgra(&frame, 320, 240).unwrap();
+        assert!(has_idr(&first), "初回はキーフレームのはず");
+        // プロファイル変種で作り直すと静止画でも IDR が出る
+        let mut enc2 =
+            kotori_client::media::H264Encoder::new(keyframe_variant_profile(profile, true))
+                .unwrap();
+        let resent = enc2.encode_bgra(&frame, 320, 240).unwrap();
+        assert!(!resent.is_empty());
+        assert!(has_idr(&resent), "再生成後は静止画でもキーフレームのはず");
+    }
+
+    #[test]
+    fn separate_decoders_do_not_cross_talk() {
+        // 2人同時共有の前提: 送信者ごとにデコーダを分ければ、
+        // 交互に届いても互いの映像（ここでは寸法）が混ざらない。
+        let profile = ScreenShareProfile::HD_30;
+        let mut enc_a = kotori_client::media::H264Encoder::new(profile).unwrap();
+        let mut enc_b = kotori_client::media::H264Encoder::new(profile).unwrap();
+        let mut dec_a = kotori_client::media::H264Decoder::new().unwrap();
+        let mut dec_b = kotori_client::media::H264Decoder::new().unwrap();
+        let frame_a = solid_bgra(320, 240, [200, 30, 30]);
+        let frame_b = solid_bgra(160, 120, [30, 30, 200]);
+        let mut dims_a = None;
+        let mut dims_b = None;
+        for _ in 0..5 {
+            let a = enc_a.encode_bgra(&frame_a, 320, 240).unwrap();
+            let b = enc_b.encode_bgra(&frame_b, 160, 120).unwrap();
+            if let Some((w, h, _)) = dec_a.decode_rgba(&a) {
+                dims_a = Some((w, h));
+            }
+            if let Some((w, h, _)) = dec_b.decode_rgba(&b) {
+                dims_b = Some((w, h));
+            }
+        }
+        assert_eq!(dims_a, Some((320, 240)));
+        assert_eq!(dims_b, Some((160, 120)));
     }
 
     #[test]

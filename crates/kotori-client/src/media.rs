@@ -254,6 +254,15 @@ impl H264Depacketizer {
         if payload.is_empty() {
             return None;
         }
+        // 壊れた／悪意あるストリームで組み立てバッファが無制限に
+        // 膨らまないよう上限を設ける（1フレーム 2MiB は画面共有で十分）。
+        const MAX_ACCESS_UNIT: usize = 2 * 1024 * 1024;
+        if self.access_unit.len() > MAX_ACCESS_UNIT || self.fu_buffer.len() > MAX_ACCESS_UNIT {
+            self.access_unit.clear();
+            self.fu_buffer.clear();
+            self.current_timestamp = None;
+            return None;
+        }
         if self.current_timestamp != Some(timestamp) {
             self.current_timestamp = Some(timestamp);
             self.access_unit.clear();

@@ -199,7 +199,7 @@ fn teardown_call() {
 }
 
 /// 受信イベントを共有状態へ反映するタスク。
-async fn event_loop(mut events: tokio::sync::mpsc::UnboundedReceiver<CallEvent>) {
+async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>) {
     // 共有者が複数いてもデコードが混ざらないようピアごとに持つ。
     // 表示は最新フレーム1枚だけ（最後に届いた相手の画面）。
     let mut decoders: HashMap<PeerId, H264Decoder> = HashMap::new();
@@ -395,7 +395,7 @@ fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> 
         shared.note.clear();
     }
     // CallHandle のコマンド用ハンドルは保持したまま、イベント受信だけ取り出す。
-    let (_dummy_tx, dummy_rx) = tokio::sync::mpsc::unbounded_channel::<CallEvent>();
+    let (_dummy_tx, dummy_rx) = tokio::sync::mpsc::channel::<CallEvent>(1);
     let events = std::mem::replace(&mut handle.events, dummy_rx);
     runtime.spawn(event_loop(events));
 

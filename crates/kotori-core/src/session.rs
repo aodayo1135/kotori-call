@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use kotori_protocol::{
     validate_display_name, ClientMessage, PeerId, PeerInfo, ProtocolError, RoomCode, ServerMessage,
-    SignalPayload,
+    SignalPayload, MAX_PEERS_PER_ROOM,
 };
 
 /// セッションが呼び出し側（UI / WebRTC 層）にやってほしいこと。
@@ -161,6 +161,17 @@ impl CallSession {
                 // SmallerPeerId では ID の小さい側だけが offer する。
                 let mut actions = Vec::new();
                 for peer in peers {
+                    // 人数上限の防御層: 輸送側（MQTT の同時入室競合等）で
+                    // 上限を超えて届いても、mesh は最大人数までに抑える。
+                    // 自分を含めて MAX_PEERS_PER_ROOM 人まで。
+                    if self.peers.len() >= MAX_PEERS_PER_ROOM.saturating_sub(1) {
+                        break;
+                    }
+                    if Some(&peer.peer_id) == self.self_id.as_ref()
+                        || self.peers.contains_key(&peer.peer_id)
+                    {
+                        continue;
+                    }
                     let to = peer.peer_id.clone();
                     let offer = self.should_offer_to(&to);
                     self.peers.insert(peer.peer_id.clone(), peer);
@@ -173,6 +184,10 @@ impl CallSession {
             ServerMessage::PeerJoined { peer } => {
                 if Some(&peer.peer_id) == self.self_id.as_ref()
                     || self.peers.contains_key(&peer.peer_id)
+                    // 満員（自分含め上限）なら新規ピアは受け付けない。
+                    // 後着側は輸送側の再確認で自ら退出する想定で、
+                    // ここでは接続を作らないことで上限を守る。
+                    || self.peers.len() >= MAX_PEERS_PER_ROOM.saturating_sub(1)
                 {
                     return Vec::new();
                 }
@@ -393,6 +408,35 @@ mod tests {
         });
         assert!(actions.is_empty());
         assert_eq!(b.peer_count(), 1);
+    }
+
+    #[test]
+    fn room_capacity_is_enforced_in_session() {
+        // 同時入室の競合で上限超えの PeerJoined が届いても mesh は増えない。
+        let mut session = CallSession::new();
+        session.handle(ServerMessage::Joined {
+            peer_id: "me".into(),
+            room: RoomCode::parse("KOTORI").unwrap(),
+            peers: vec![],
+        });
+        for i in 0..(MAX_PEERS_PER_ROOM + 3) {
+            session.handle(ServerMessage::PeerJoined {
+                peer: peer(&format!("peer-{i}"), "友達"),
+            });
+        }
+        assert_eq!(session.peer_count(), MAX_PEERS_PER_ROOM - 1);
+
+        // Joined の既存ピア一覧が上限超えでも切り捨てる。
+        let mut session = CallSession::new();
+        let many: Vec<PeerInfo> = (0..MAX_PEERS_PER_ROOM + 2)
+            .map(|i| peer(&format!("peer-{i}"), "友達"))
+            .collect();
+        session.handle(ServerMessage::Joined {
+            peer_id: "me".into(),
+            room: RoomCode::parse("KOTORI").unwrap(),
+            peers: many,
+        });
+        assert_eq!(session.peer_count(), MAX_PEERS_PER_ROOM - 1);
     }
 
     #[test]

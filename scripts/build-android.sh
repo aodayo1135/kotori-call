@@ -109,9 +109,46 @@ if [ "$MISSING" -ne 0 ]; then
 fi
 echo "OK: all NEEDED libraries are bundled or system libraries"
 
+# ---- 署名鍵（上書きインストール対策）----
+# 公開リポジトリに秘密鍵は置かない。GitHub Actions Secrets に登録した
+# base64 の keystore をここで復元して Gradle へ渡す（詳細 android/README.md）。
+# ワークフロー側で次の env を渡すこと:
+#   KOTORI_KEYSTORE_BASE64 / KOTORI_KEYSTORE_PASSWORD /
+#   KOTORI_KEY_ALIAS / KOTORI_KEY_PASSWORD
+# Secrets 未登録の間は従来どおり自動生成デバッグ鍵になり、ビルドごとに
+# 署名が変わる＝更新時に旧版のアンインストールが必要になる。
+if [ -n "${KOTORI_KEYSTORE_BASE64:-}" ]; then
+  KEYSTORE_TMP="$(mktemp "${RUNNER_TEMP:-/tmp}/kotori-signing.XXXXXX.keystore")"
+  chmod 600 "$KEYSTORE_TMP"
+  # 改行入り base64 でも読めるよう空白を除いて復元する
+  printf '%s' "$KOTORI_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d >"$KEYSTORE_TMP"
+  if [ ! -s "$KEYSTORE_TMP" ]; then
+    echo "::error::KOTORI_KEYSTORE_BASE64 を復元できませんでした。Secrets の登録内容を確認してください"
+    exit 1
+  fi
+  export KOTORI_KEYSTORE_PATH="$KEYSTORE_TMP"
+  trap 'rm -f "$KEYSTORE_TMP"' EXIT
+  echo "OK: 固定署名鍵で署名します（上書きインストール可能）"
+else
+  echo "::warning::署名鍵 Secrets（KOTORI_KEYSTORE_BASE64）が未登録です。ビルドごとに署名が変わり、更新時は旧版のアンインストールが必要になります。android/README.md を参照してください"
+fi
+# versionCode を CI 実行番号で単調に上げる（古い apk の誤インストール防止）
+if [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
+  export KOTORI_VERSION_CODE="$GITHUB_RUN_NUMBER"
+fi
+
 run_logged gradle -p android assembleDebug --stacktrace
 APK="android/app/build/outputs/apk/debug/app-debug.apk"
 ls -lh "$APK"
+# 署名証明書の指紋をログに出す。毎回同じ値なら署名が固定できている証拠で、
+# 変わっていたら上書きできないので配る前に気付ける。
+APKSIGNER="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f 2>/dev/null | sort | tail -n 1)"
+if [ -n "$APKSIGNER" ]; then
+  echo "== APK signing certificate:"
+  "$APKSIGNER" verify --print-certs "$APK" | grep -iE 'SHA-256 digest|Signer #1 certificate DN' || true
+else
+  echo "::warning::apksigner が見つからず署名指紋を確認できませんでした"
+fi
 # apk の中に arm64 の .so が入っているか最終検証（実機バグの再発防止）
 if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/libkotori_android.so"; then
   echo "::error::apk 内に lib/arm64-v8a/libkotori_android.so がありません"

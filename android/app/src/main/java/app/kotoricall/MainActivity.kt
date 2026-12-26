@@ -3,14 +3,19 @@ package app.kotoricall
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -59,6 +64,7 @@ class MainActivity : Activity() {
     private lateinit var joinButton: Button
     private lateinit var leaveButton: Button
     private lateinit var muteButton: Button
+    private lateinit var speakerButton: Button
     private lateinit var shareButton: Button
     private lateinit var remoteView: ImageView
     private lateinit var tailscaleLabel: TextView
@@ -78,6 +84,21 @@ class MainActivity : Activity() {
     private var notificationPermissionAsked = false
     @Volatile private var muted = false
     /**
+     * 音声出力先。true=スピーカー、false=イヤホン系（Bluetooth/有線）。
+     * 通話開始時はイヤホンが繋がっていればそちら、無ければスピーカー。
+     * 通話中の接続/切断にも追従する（audioDeviceCallback）。
+     */
+    @Volatile private var speakerOn = true
+    /** 音声スレッドが動いている間だけ経路切替を適用する。 */
+    @Volatile private var audioActive = false
+    /** Bluetooth許可待ちで保留中の経路切替（許可後に適用する）。 */
+    private var pendingBluetoothRoute = false
+    /** SCOが一度接続できたか（接続前のDISCONNECTED通知で誤って戻さない）。 */
+    @Volatile private var scoWasConnected = false
+    /** 表示用キャッシュ（定期UI更新でデバイス列挙を繰り返さない）。 */
+    @Volatile private var cachedHasBluetooth = false
+    @Volatile private var cachedHasWired = false
+    /**
      * 音声スレッドの世代番号。開始のたびに新しい世代を発行し、停止で
      * 世代を進めて古いスレッドを無効化する。退出→すぐ再入室しても
      * 古いマイク/再生スレッドが新しい通話へ混ざらない（読み取りで
@@ -95,6 +116,66 @@ class MainActivity : Activity() {
     private var remoteBitmap: Bitmap? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * 通話中のイヤホン接続/切断に追従する。繋がったらイヤホンへ、
+     * 外れたらスピーカーへ自動で切り替える（手動切替はボタンで上書き可）。
+     * コールバックはメインスレッドで受ける。
+     */
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (!audioActive) return
+            if (addedDevices.any { isHeadsetType(it.type) }) {
+                speakerOn = false
+                applyAudioRoute()
+                toast("イヤホンに切り替えました")
+                updateButtons()
+            }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            if (!audioActive) return
+            if (removedDevices.any { isHeadsetType(it.type) } && !hasHeadsetDevice()) {
+                speakerOn = true
+                applyAudioRoute()
+                toast("スピーカーに切り替えました")
+                updateButtons()
+            }
+        }
+    }
+
+    /**
+     * Bluetooth SCO（通話用リンク）の状態変化を受ける。
+     * 接続に失敗/切断したらスピーカーへ戻して無音のままにしない。
+     */
+    private val scoReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!audioActive) return
+            val state = intent?.getIntExtra(
+                AudioManager.EXTRA_SCO_AUDIO_STATE,
+                AudioManager.SCO_AUDIO_STATE_ERROR
+            ) ?: return
+            if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
+                scoWasConnected = true
+            }
+            if ((state == AudioManager.SCO_AUDIO_STATE_ERROR ||
+                    (state == AudioManager.SCO_AUDIO_STATE_DISCONNECTED &&
+                        scoWasConnected)) &&
+                !speakerOn && hasBluetoothScoDevice()
+            ) {
+                scoWasConnected = false
+                // SCOが落ちたのにイヤホン表示のままだと聞こえない。
+                // 一度スピーカーへ逃がし、ボタンで再試行できるようにする。
+                speakerOn = true
+                applyAudioRoute()
+                localMessage.text =
+                    "⚠ Bluetoothイヤホンに接続できませんでした。スピーカーで再生します"
+                updateButtons()
+            } else {
+                updateButtons()
+            }
+        }
+    }
 
     /** ステータスと相手画面を定期更新する（約20fps）。 */
     private val uiTick = object : Runnable {
@@ -204,6 +285,10 @@ class MainActivity : Activity() {
             text = "ミュート"
             setOnClickListener { onMuteClicked() }
         }
+        speakerButton = Button(this).apply {
+            text = "🔊 出力: スピーカー"
+            setOnClickListener { onSpeakerClicked() }
+        }
         shareButton = Button(this).apply {
             text = "画面を共有"
             setOnClickListener { onShareClicked() }
@@ -214,7 +299,15 @@ class MainActivity : Activity() {
         root.addView(joinButton)
         root.addView(leaveButton)
         root.addView(muteButton)
+        root.addView(speakerButton)
         root.addView(shareButton)
+        // 署名が変わった版は上書きできないことがある。その時の案内を
+        // インストール画面で困らないよう先に小さく出しておく。
+        root.addView(TextView(this).apply {
+            text = "更新で「インストールできません」なら、旧版を一度アンインストールしてから入れてね"
+            textSize = 12f
+            setTextColor(muted)
+        })
 
         status = TextView(this).apply {
             text = if (nativeOk) {
@@ -281,6 +374,13 @@ class MainActivity : Activity() {
             )
         }
         setContentView(scrollView)
+        // 通話中のイヤホン接続/切断とBluetooth SCO状態に追従する。
+        val audioManager = getSystemService(AudioManager::class.java)
+        audioManager.registerAudioDeviceCallback(audioDeviceCallback, uiHandler)
+        registerReceiver(
+            scoReceiver,
+            IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
+        )
         updateButtons()
     }
 
@@ -301,6 +401,17 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         uiHandler.removeCallbacks(uiTick)
+        try {
+            getSystemService(AudioManager::class.java)
+                .unregisterAudioDeviceCallback(audioDeviceCallback)
+        } catch (e: Exception) {
+            // 登録されていないだけ
+        }
+        try {
+            unregisterReceiver(scoReceiver)
+        } catch (e: Exception) {
+            // 登録されていないだけ
+        }
         if (isFinishing) {
             stopAudioThreads()
             // 音声のみでも前面サービスが動いているので必ず止める。
@@ -380,6 +491,8 @@ class MainActivity : Activity() {
         leaveButton.isEnabled = nativeOk && joined && !leaving
         muteButton.isEnabled = nativeOk && joined && !leaving
         muteButton.text = if (muted) "ミュート解除" else "ミュート"
+        speakerButton.isEnabled = nativeOk && joined && !leaving
+        speakerButton.text = "🔊 出力: ${audioRouteLabel()}（タップで切替）"
         // 共有は同意画面表示中・開始中・停止中は連打できないようにする。
         // 共有状態はサービス側が正（システムUIから止められた場合に追従する）。
         shareButton.isEnabled = nativeOk && joined && !leaving &&
@@ -694,6 +807,23 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_BLUETOOTH_PERMISSION) {
+            val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+            if (granted && pendingBluetoothRoute && audioActive) {
+                applyAudioRoute()
+            } else if (!granted) {
+                speakerOn = true
+                if (audioActive) applyAudioRoute()
+                localMessage.text =
+                    "⚠ Bluetoothの許可がないためスピーカーで再生します。" +
+                        "設定 > アプリ > Kotori Call > 権限 で許可するとイヤホンが使えます"
+            }
+            pendingBluetoothRoute = false
+            updateButtons()
+            return
+        }
         if (requestCode == REQ_CALL_PERMISSIONS) {
             // grantResults の並びに依存せず、現在の許可状態で判定する。
             val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
@@ -727,10 +857,16 @@ class MainActivity : Activity() {
         // 新しい世代を発行する。古い世代のスレッドは次に目覚めた時点で
         // 世代不一致となり、何も送らずに終わる（二重送信・二重再生防止）。
         val generation = audioGeneration.incrementAndGet()
-        val audioManager = getSystemService(AudioManager::class.java)
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        audioActive = true
+        scoWasConnected = false
+        // イヤホンが繋がっていればそちら、無ければスピーカーから始める。
+        // MODE_IN_COMMUNICATION の既定（受話口寄り）に任せると
+        // タブレットでも小さく聞こえることがあるため明示する。
+        speakerOn = !hasHeadsetDevice()
+        applyAudioRoute()
         micThread = Thread({ micLoop(generation) }, "kotori-mic").apply { start() }
         playbackThread = Thread({ playbackLoop(generation) }, "kotori-playback").apply { start() }
+        updateButtons()
     }
 
     private fun stopAudioThreads() {
@@ -739,9 +875,175 @@ class MainActivity : Activity() {
         audioGeneration.incrementAndGet()
         micThread = null
         playbackThread = null
+        // 先に無効化してから経路を戻す（SCO切断通知で誤動作しないため）。
+        audioActive = false
+        pendingBluetoothRoute = false
+        scoWasConnected = false
         val audioManager = getSystemService(AudioManager::class.java)
+        try {
+            @Suppress("DEPRECATION")
+            audioManager.stopBluetoothSco()
+            @Suppress("DEPRECATION")
+            audioManager.isBluetoothScoOn = false
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.clearCommunicationDevice()
+            }
+        } catch (e: Exception) {
+            // 経路が既に戻っている場合など。モードだけは下で戻す。
+        }
         if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
             audioManager.mode = AudioManager.MODE_NORMAL
+        }
+    }
+
+    // ---- 音声出力先（スピーカー / Bluetooth / 有線）----
+
+    private fun onSpeakerClicked() {
+        if (!joined || leaving) return
+        speakerOn = !speakerOn
+        applyAudioRoute()
+        updateButtons()
+    }
+
+    /** 現在の出力先表示。実際のデバイス有無と合わせて出す。 */
+    private fun audioRouteLabel(): String = when {
+        speakerOn -> "スピーカー"
+        cachedHasBluetooth -> "Bluetoothイヤホン"
+        cachedHasWired -> "有線イヤホン"
+        else -> "イヤホン（未接続）"
+    }
+
+    private fun isHeadsetType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            // TYPE_BLE_HEADSET は API 31+ の定数（値の比較だけなら旧端末でも安全）
+            type == AudioDeviceInfo.TYPE_BLE_HEADSET
+
+    private fun outputDevices(): Array<AudioDeviceInfo> = try {
+        getSystemService(AudioManager::class.java)
+            .getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+    } catch (e: Exception) {
+        emptyArray()
+    }
+
+    private fun hasHeadsetDevice(): Boolean =
+        outputDevices().any { isHeadsetType(it.type) }
+
+    private fun hasBluetoothScoDevice(): Boolean = outputDevices().any {
+        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+    }
+
+    private fun hasWiredHeadsetDevice(): Boolean = outputDevices().any {
+        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+    }
+
+    /**
+     * speakerOn に合わせて AudioManager の経路を切り替える。
+     * Android 12+ は setCommunicationDevice、Android 9〜11 は
+     * isSpeakerphoneOn + Bluetooth SCO の旧APIを使う。
+     * Bluetooth利用に許可が要る端末では、ここで許可を求めて
+     * 許可後に再適用する（それまではスピーカーのまま）。
+     */
+    private fun applyAudioRoute() {
+        if (!audioActive) return
+        val audioManager = getSystemService(AudioManager::class.java)
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        cachedHasBluetooth = hasBluetoothScoDevice()
+        cachedHasWired = hasWiredHeadsetDevice()
+        val wantBluetooth = !speakerOn && cachedHasBluetooth
+        if (wantBluetooth &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingBluetoothRoute = true
+            requestPermissions(
+                arrayOf(Manifest.permission.BLUETOOTH_CONNECT),
+                REQ_BLUETOOTH_PERMISSION
+            )
+            // 許可が下りるまでは聞こえる方（スピーカー）にしておく。
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = true
+            return
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // API 31+: 通信デバイスを明示指定するのが正規の方法。
+                val targetType = when {
+                    speakerOn -> AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    wantBluetooth -> null // Bluetooth系は実デバイスから選ぶ
+                    hasWiredHeadsetDevice() -> null
+                    else -> AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }
+                val device = audioManager.availableCommunicationDevices.firstOrNull {
+                    if (targetType != null) {
+                        it.type == targetType
+                    } else if (wantBluetooth) {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    } else {
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    }
+                }
+                if (device != null) {
+                    audioManager.setCommunicationDevice(device)
+                } else {
+                    audioManager.clearCommunicationDevice()
+                }
+                // 旧API側も合わせておく（機種差の吸収）。
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = speakerOn
+                if (wantBluetooth) {
+                    @Suppress("DEPRECATION")
+                    audioManager.startBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = true
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.stopBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = false
+                }
+            } else {
+                // Android 9〜11: スピーカーフォンと SCO の組み合わせ。
+                if (wantBluetooth) {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = false
+                    @Suppress("DEPRECATION")
+                    audioManager.startBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = true
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.stopBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = false
+                    // 有線イヤホン選択時はスピーカーを切れば自動でそちらへ。
+                    // イヤホンが無いのに speakerOn=false ならスピーカーへ逃がす。
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn =
+                        speakerOn || !hasWiredHeadsetDevice()
+                }
+            }
+        } catch (e: Exception) {
+            // 経路切替に失敗しても通話自体は続ける。聞こえる方へ戻す。
+            try {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = true
+            } catch (e2: Exception) {
+                // ここまで失敗したら表示だけ出す
+            }
+            speakerOn = true
+            localMessage.text = "⚠ 音声の出力先を切り替えられませんでした。スピーカーで再生します"
         }
     }
 
@@ -936,6 +1238,7 @@ class MainActivity : Activity() {
 
         private const val REQ_CALL_PERMISSIONS = 1
         private const val REQ_CAPTURE = 2
+        private const val REQ_BLUETOOTH_PERMISSION = 3
         private const val SHARE_START_TIMEOUT_MS = 10_000L
         private const val SAMPLE_RATE = 48_000
         private const val FRAME_SAMPLES = 960 // 20ms

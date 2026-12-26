@@ -8,7 +8,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.graphics.Point
+import android.util.DisplayMetrics
+import android.view.Display
+import android.view.WindowManager
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -49,6 +54,27 @@ class CallService : Service() {
     // フレーム詰め直し用バッファ（キャプチャスレッドでのみ触る）
     private var frameBuffer: ByteArray? = null
     private var lastFrameAtMs = 0L
+
+    // 現在のキャプチャ寸法。回転で変わるので固定値として握らない。
+    @Volatile private var captureWidth = 0
+    @Volatile private var captureHeight = 0
+    private var displayManager: DisplayManager? = null
+
+    /**
+     * 共有中の回転・画面サイズ変更に追従する。
+     * VirtualDisplay を作り直すのではなく resize + 新しい
+     * ImageReader の Surface への差し替えで済ませる
+     * （同意の取り直しが要らず、共有が途切れにくい）。
+     * 処理はキャプチャスレッドへ寄せてフレーム処理と直列化する。
+     */
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            captureHandler?.post { resizeCaptureIfNeeded() }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -123,6 +149,15 @@ class CallService : Service() {
         isShareStarting = false
         isInCall = false
         super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // 回転の取りこぼし防止（DisplayListener と二重でも寸法が
+        // 同じなら何もしないので安全）。
+        if (isSharing) {
+            captureHandler?.post { resizeCaptureIfNeeded() }
+        }
     }
 
     /**
@@ -212,21 +247,22 @@ class CallService : Service() {
         }, handler)
 
         // 長辺1280pxまで縮小して取得する（720pプロファイル相当・偶数寸法）。
-        val metrics = resources.displayMetrics
-        val scale = min(1f, MAX_CAPTURE_LONG_SIDE.toFloat() / max(metrics.widthPixels, metrics.heightPixels))
-        val width = max(2, (metrics.widthPixels * scale).toInt() and 1.inv())
-        val height = max(2, (metrics.heightPixels * scale).toInt() and 1.inv())
+        val size = captureSizeForDisplay() ?: run {
+            stopSharing()
+            return false
+        }
+        val (width, height, densityDpi) = size
 
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
-        reader.setOnImageAvailableListener({ onFrameAvailable(it, width, height) }, handler)
+        reader.setOnImageAvailableListener({ onFrameAvailable(it) }, handler)
 
         virtualDisplay = try {
             mediaProjection.createVirtualDisplay(
                 "kotori-call",
                 width,
                 height,
-                metrics.densityDpi,
+                densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 reader.surface,
                 null,
@@ -239,28 +275,137 @@ class CallService : Service() {
             stopSharing()
             return false
         }
+        captureWidth = width
+        captureHeight = height
         frameBuffer = ByteArray(width * height * 4)
         lastFrameAtMs = 0L
         isSharing = true
+        // 共有中の回転に追従する（解除は stopSharing）。
+        val dm = getSystemService(DisplayManager::class.java)
+        displayManager = dm
+        try {
+            dm.registerDisplayListener(displayListener, handler)
+        } catch (e: Exception) {
+            // 登録できなくても共有自体は続ける（回転時は寸法が古いまま）
+        }
         NativeBridge.setSharing(true)
         return true
     }
 
-    /** ImageReader のコールバック（キャプチャスレッド）。最大60fpsに間引く。 */
-    private fun onFrameAvailable(reader: ImageReader, width: Int, height: Int) {
+    /**
+     * 現在の実画面サイズからキャプチャ寸法を決める。
+     * resources.displayMetrics は Service では回転に追従しないことが
+     * あるため、WindowManager の実サイズ（getRealSize）を見る。
+     * 戻り値は (width, height, densityDpi)。取得できなければ null。
+     */
+    private fun captureSizeForDisplay(): Triple<Int, Int, Int>? {
+        return try {
+            val windowManager = getSystemService(WindowManager::class.java)
+            @Suppress("DEPRECATION")
+            val display = windowManager.defaultDisplay
+            val realSize = Point()
+            @Suppress("DEPRECATION")
+            display.getRealSize(realSize)
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            val displayWidth = if (realSize.x > 0) realSize.x else metrics.widthPixels
+            val displayHeight = if (realSize.y > 0) realSize.y else metrics.heightPixels
+            if (displayWidth <= 0 || displayHeight <= 0) return null
+            val scale = min(
+                1f,
+                MAX_CAPTURE_LONG_SIDE.toFloat() / max(displayWidth, displayHeight)
+            )
+            val width = max(2, (displayWidth * scale).toInt() and 1.inv())
+            val height = max(2, (displayHeight * scale).toInt() and 1.inv())
+            Triple(width, height, metrics.densityDpi)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 回転などで画面寸法が変わっていたら、VirtualDisplay と
+     * ImageReader を新しい寸法へ合わせる（キャプチャスレッドで実行）。
+     * 同意トークンはそのまま使えるので共有は途切れない。
+     * 失敗したら古い寸法のまま共有を続ける（止めるよりまし）。
+     */
+    private fun resizeCaptureIfNeeded() {
+        val display = virtualDisplay ?: return
+        val handler = captureHandler ?: return
+        if (!isSharing) return
+        val size = captureSizeForDisplay() ?: return
+        val (width, height, densityDpi) = size
+        if (width == captureWidth && height == captureHeight) return
+
+        val newReader = try {
+            ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        } catch (e: Exception) {
+            return
+        }
+        newReader.setOnImageAvailableListener({ onFrameAvailable(it) }, handler)
+        try {
+            // 先に VirtualDisplay の寸法を変えてから Surface を差し替える。
+            display.resize(width, height, densityDpi)
+            display.surface = newReader.surface
+        } catch (e: Exception) {
+            // 差し替えに失敗したら新しい Reader を捨てて旧寸法で続ける。
+            // Surface が中途半端な場合はフレームが来なくなるだけなので、
+            // 次の回転/再共有で回復できるよう状態は旧寸法のままにする。
+            try {
+                newReader.close()
+            } catch (e2: Exception) {
+                // 閉じるものが無いだけ
+            }
+            return
+        }
+        val oldReader = imageReader
+        imageReader = newReader
+        captureWidth = width
+        captureHeight = height
+        frameBuffer = ByteArray(width * height * 4)
+        // 旧 Reader は Surface 差し替え後に閉じる（先に閉じると
+        // VirtualDisplay の描画先が無くなる瞬間ができる）。
+        try {
+            oldReader?.close()
+        } catch (e: Exception) {
+            // 既に閉じている場合
+        }
+    }
+
+    /**
+     * ImageReader のコールバック（キャプチャスレッド）。最大60fpsに間引く。
+     * 寸法は開始時の固定値ではなく Image 自体から取る（回転で
+     * Reader を差し替えた直後の旧寸法フレームでも壊れないため）。
+     */
+    private fun onFrameAvailable(reader: ImageReader) {
         val image = try {
             reader.acquireLatestImage()
         } catch (e: IllegalStateException) {
             null
         } ?: return
         try {
+            val width = image.width
+            val height = image.height
+            if (width <= 0 || height <= 0) return
             val now = SystemClock.uptimeMillis()
             if (now - lastFrameAtMs < MIN_FRAME_INTERVAL_MS) return
             lastFrameAtMs = now
 
             val plane = image.planes.firstOrNull() ?: return
             val buffer = plane.buffer
-            val out = frameBuffer ?: return
+            // 回転直後はバッファ寸法が合わないことがあるので合わせ直す。
+            var out = frameBuffer
+            if (out == null || out.size != width * height * 4) {
+                out = ByteArray(width * height * 4)
+                frameBuffer = out
+            }
+            // ストライド計算がバッファ容量を超える異常フレームは捨てる。
+            if (plane.rowStride.toLong() * (height - 1) + width * 4L >
+                buffer.capacity()
+            ) {
+                return
+            }
             val rowBytes = width * 4
             if (plane.pixelStride == 4 && plane.rowStride == rowBytes) {
                 buffer.rewind()
@@ -293,6 +438,14 @@ class CallService : Service() {
     private fun stopSharing() {
         val wasSharing = isSharing
         isSharing = false
+        try {
+            displayManager?.unregisterDisplayListener(displayListener)
+        } catch (e: Exception) {
+            // 登録されていないだけ
+        }
+        displayManager = null
+        captureWidth = 0
+        captureHeight = 0
         virtualDisplay?.release()
         virtualDisplay = null
         imageReader?.close()

@@ -1,6 +1,11 @@
 //! マイク入力・スピーカー出力（cpal、feature `audio`）。
 //!
 //! 内部形式は 48kHz モノラル i16 に統一し、デバイス形式との変換はここで行う。
+//!
+//! デバイス切替への追従: 監視スレッドが既定デバイス（名前・形式）と
+//! ストリームエラーを定期的に確認し、消失・既定変更・エラー時は
+//! その方向だけ開き直す。ヘッドセットの抜き差しや Windows の既定
+//! デバイス変更で、再起動なしに音声が復帰する。
 
 use std::collections::VecDeque;
 use std::sync::mpsc::SyncSender;
@@ -78,138 +83,486 @@ pub fn push_playback(buffer: &PlaybackBuffer, pcm: &[i16]) {
     }
 }
 
+/// 開いている（または開くべき）デバイスの素性。既定デバイスが
+/// これと食い違ったら開き直す。cpal 0.15 はデバイスIDを公開しない
+/// ため名前＋形式で識別する（同名デバイス同士の入れ替えは検知できない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    pub name: String,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub sample_format: String,
+}
+
+/// 監視スレッドが次にすべきこと。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceAction {
+    /// そのまま使う（未接続同士も含む。現れたら次の確認で開く）。
+    Keep,
+    /// 現在の既定デバイスで開き直す（初回・切替・エラー復帰）。
+    Reopen,
+    /// デバイスが消えたので閉じて、再出現を待つ。
+    Close,
+}
+
+/// 開いているデバイス・現在の既定デバイス・エラー有無から行動を決める。
+pub fn device_action(
+    opened: Option<&DeviceIdentity>,
+    current: Option<&DeviceIdentity>,
+    stream_errored: bool,
+) -> DeviceAction {
+    match (opened, current) {
+        (Some(_), None) => DeviceAction::Close,
+        (None, Some(_)) => DeviceAction::Reopen,
+        (None, None) => DeviceAction::Keep,
+        (Some(opened), Some(current)) => {
+            if stream_errored || opened != current {
+                DeviceAction::Reopen
+            } else {
+                DeviceAction::Keep
+            }
+        }
+    }
+}
+
+/// 音声入出力の現在状態（UI表示用。デバイス切替で随時更新される）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioStatus {
+    /// マイク名（開けている場合）。
+    pub input_name: Option<String>,
+    /// マイクを開けていない理由（権限なし・デバイスなし等）。
+    pub input_error: Option<String>,
+    /// スピーカー名（開けている場合）。
+    pub output_name: Option<String>,
+    /// スピーカーを開けていない理由。
+    pub output_error: Option<String>,
+}
+
 #[cfg(feature = "audio")]
 mod device {
     use super::*;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// 既定デバイスの確認間隔。抜き差し・切替に1秒以内で追従する。
+    const POLL_INTERVAL: Duration = Duration::from_millis(500);
+    /// 開き直しに失敗した時の再試行間隔（同じデバイスに対して）。
+    const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
     pub struct AudioIo {
-        _input: Option<cpal::Stream>,
-        _output: Option<cpal::Stream>,
-        /// マイク名（開けた場合）。UIの権限・デバイス確認表示用。
-        pub input_name: Option<String>,
-        /// マイクを開けなかった理由（権限なし・デバイスなし等）。黙って無視しない。
-        pub input_error: Option<String>,
-        /// スピーカーを開けなかった理由。
-        pub output_error: Option<String>,
+        status: Arc<Mutex<AudioStatus>>,
+        stop: Arc<AtomicBool>,
+        supervisor: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl AudioIo {
+        /// 現在の状態（デバイス切替・復帰が反映される）。
+        pub fn status(&self) -> AudioStatus {
+            self.status.lock().map(|s| s.clone()).unwrap_or_default()
+        }
+    }
+
+    impl Drop for AudioIo {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.supervisor.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// 片方向（入力または出力）の開いているストリームと素性。
+    struct OpenStream {
+        _stream: cpal::Stream,
+        identity: DeviceIdentity,
+        /// cpal のエラーコールバックが立てる（デバイス消失など）。
+        errored: Arc<AtomicBool>,
     }
 
     /// マイク入力を開始し、48kHzモノラルPCMを上限付き `tx` へ流す。
     /// 各PCMには取得時点のセッション世代（`epoch`）を付ける。入室前に
     /// 録れた音声が入室後に遅れて相手へ届かないよう、受け側で世代が
     /// 合わない分を捨てるため。スピーカー出力は `playback` から再生する。
+    ///
+    /// 最初の試行は同期で行い、結果を `status()` で即確認できる。
+    /// 失敗しても監視スレッドが再試行し続けるため、後からデバイスを
+    /// つないだり権限を直したりすれば自動で復帰する。
     pub fn start(
         tx: SyncSender<(u64, Vec<i16>)>,
         epoch: Arc<AtomicU64>,
         playback: PlaybackBuffer,
-    ) -> Result<AudioIo, String> {
-        let host = cpal::default_host();
-        // マイク/スピーカーの失敗は握りつぶさず、理由をUIへ返す
-        // （権限が無いのに「入室できたが声が届かない」状態にしない）。
-        let (input, input_name, input_error) = match start_input(&host, tx, epoch) {
-            Ok((stream, name)) => (Some(stream), Some(name), None),
-            Err(e) => (None, None, Some(e)),
+    ) -> AudioIo {
+        let status = Arc::new(Mutex::new(AudioStatus::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let supervisor = {
+            let status = status.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || supervise(tx, epoch, playback, status, stop))
         };
-        let (output, output_error) = match start_output(&host, playback) {
-            Ok(stream) => (Some(stream), None),
-            Err(e) => (None, Some(e)),
-        };
-        if input.is_none() && output.is_none() {
-            return Err(format!(
-                "マイク: {} / スピーカー: {}",
-                input_error.as_deref().unwrap_or("不明"),
-                output_error.as_deref().unwrap_or("不明")
-            ));
+        // 初回の開通結果を UI がすぐ表示できるよう、少しだけ待つ。
+        // 監視スレッドの初回試行はポーリング待ちなしで即行われる。
+        for _ in 0..100 {
+            {
+                let s = status.lock().unwrap();
+                if s.input_name.is_some()
+                    || s.input_error.is_some()
+                    || s.output_name.is_some()
+                    || s.output_error.is_some()
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        Ok(AudioIo {
-            _input: input,
-            _output: output,
-            input_name,
-            input_error,
-            output_error,
-        })
+        AudioIo {
+            status,
+            stop,
+            supervisor: Some(supervisor),
+        }
+    }
+
+    fn set_status(status: &Arc<Mutex<AudioStatus>>, update: impl FnOnce(&mut AudioStatus)) {
+        if let Ok(mut s) = status.lock() {
+            update(&mut s);
+        }
+    }
+
+    /// 既定デバイスの素性を取る。デバイスなし・形式取得失敗なら
+    /// (None, 理由) を返す。
+    fn current_identity(
+        host: &cpal::Host,
+        input: bool,
+    ) -> (Option<DeviceIdentity>, Option<String>) {
+        let device = if input {
+            host.default_input_device()
+        } else {
+            host.default_output_device()
+        };
+        let Some(device) = device else {
+            return (
+                None,
+                Some(if input {
+                    "マイクが見つかりません（接続とWindowsのサウンド設定を確認してね）".into()
+                } else {
+                    "スピーカーが見つかりません".into()
+                }),
+            );
+        };
+        let config = if input {
+            device.default_input_config()
+        } else {
+            device.default_output_config()
+        };
+        match config {
+            Ok(config) => (
+                Some(DeviceIdentity {
+                    name: device.name().unwrap_or_else(|_| {
+                        if input {
+                            "マイク"
+                        } else {
+                            "スピーカー"
+                        }
+                        .into()
+                    }),
+                    channels: config.channels(),
+                    sample_rate: config.sample_rate().0,
+                    sample_format: config.sample_format().to_string(),
+                }),
+                None,
+            ),
+            Err(e) => (None, Some(e.to_string())),
+        }
+    }
+
+    /// 監視ループ。入力・出力を独立に開き直すので、片方の切替で
+    /// もう片方が途切れることはない。
+    fn supervise(
+        tx: SyncSender<(u64, Vec<i16>)>,
+        epoch: Arc<AtomicU64>,
+        playback: PlaybackBuffer,
+        status: Arc<Mutex<AudioStatus>>,
+        stop: Arc<AtomicBool>,
+    ) {
+        let mut input: Option<OpenStream> = None;
+        let mut output: Option<OpenStream> = None;
+        // 同じデバイスへの再試行を間引くための記録。
+        let mut input_retry: Option<(DeviceIdentity, Instant)> = None;
+        let mut output_retry: Option<(DeviceIdentity, Instant)> = None;
+        while !stop.load(Ordering::SeqCst) {
+            let host = cpal::default_host();
+            supervise_input(&host, &tx, &epoch, &status, &mut input, &mut input_retry);
+            supervise_output(&host, &playback, &status, &mut output, &mut output_retry);
+            // 停止要求に素早く応えるよう細かく寝る。
+            for _ in 0..10 {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(POLL_INTERVAL / 10);
+            }
+        }
+        // ストリームはここで閉じる（drop）。
+    }
+
+    fn retry_due(retry: &Option<(DeviceIdentity, Instant)>, current: &DeviceIdentity) -> bool {
+        match retry {
+            Some((identity, at)) if identity == current => at.elapsed() >= RETRY_INTERVAL,
+            _ => true,
+        }
+    }
+
+    fn supervise_input(
+        host: &cpal::Host,
+        tx: &SyncSender<(u64, Vec<i16>)>,
+        epoch: &Arc<AtomicU64>,
+        status: &Arc<Mutex<AudioStatus>>,
+        opened: &mut Option<OpenStream>,
+        retry: &mut Option<(DeviceIdentity, Instant)>,
+    ) {
+        let (current, current_error) = current_identity(host, true);
+        let errored = opened
+            .as_ref()
+            .map(|s| s.errored.load(Ordering::SeqCst))
+            .unwrap_or(false);
+        match device_action(
+            opened.as_ref().map(|s| &s.identity),
+            current.as_ref(),
+            errored,
+        ) {
+            DeviceAction::Keep => {
+                if opened.is_none() {
+                    set_status(status, |s| {
+                        s.input_name = None;
+                        s.input_error = current_error;
+                    });
+                }
+            }
+            DeviceAction::Close => {
+                *opened = None;
+                *retry = None;
+                set_status(status, |s| {
+                    s.input_name = None;
+                    s.input_error = current_error;
+                });
+            }
+            DeviceAction::Reopen => {
+                let current = current.unwrap();
+                if !retry_due(retry, &current) {
+                    return;
+                }
+                // 先に古いストリームを閉じてから開く（同じデバイスの
+                // 二重オープンで失敗しないため）。
+                *opened = None;
+                match start_input(host, tx.clone(), epoch.clone()) {
+                    Ok(stream) => {
+                        *retry = None;
+                        set_status(status, |s| {
+                            s.input_name = Some(stream.identity.name.clone());
+                            s.input_error = None;
+                        });
+                        *opened = Some(stream);
+                    }
+                    Err(e) => {
+                        *retry = Some((current, Instant::now()));
+                        set_status(status, |s| {
+                            s.input_name = None;
+                            s.input_error = Some(e);
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn supervise_output(
+        host: &cpal::Host,
+        playback: &PlaybackBuffer,
+        status: &Arc<Mutex<AudioStatus>>,
+        opened: &mut Option<OpenStream>,
+        retry: &mut Option<(DeviceIdentity, Instant)>,
+    ) {
+        let (current, current_error) = current_identity(host, false);
+        let errored = opened
+            .as_ref()
+            .map(|s| s.errored.load(Ordering::SeqCst))
+            .unwrap_or(false);
+        match device_action(
+            opened.as_ref().map(|s| &s.identity),
+            current.as_ref(),
+            errored,
+        ) {
+            DeviceAction::Keep => {
+                if opened.is_none() {
+                    set_status(status, |s| {
+                        s.output_name = None;
+                        s.output_error = current_error;
+                    });
+                }
+            }
+            DeviceAction::Close => {
+                *opened = None;
+                *retry = None;
+                set_status(status, |s| {
+                    s.output_name = None;
+                    s.output_error = current_error;
+                });
+            }
+            DeviceAction::Reopen => {
+                let current = current.unwrap();
+                if !retry_due(retry, &current) {
+                    return;
+                }
+                *opened = None;
+                match start_output(host, playback.clone()) {
+                    Ok(stream) => {
+                        *retry = None;
+                        set_status(status, |s| {
+                            s.output_name = Some(stream.identity.name.clone());
+                            s.output_error = None;
+                        });
+                        *opened = Some(stream);
+                    }
+                    Err(e) => {
+                        *retry = Some((current, Instant::now()));
+                        set_status(status, |s| {
+                            s.output_name = None;
+                            s.output_error = Some(e);
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn identity_of(
+        device: &cpal::Device,
+        config: &cpal::SupportedStreamConfig,
+        fallback_name: &str,
+    ) -> DeviceIdentity {
+        DeviceIdentity {
+            name: device.name().unwrap_or_else(|_| fallback_name.into()),
+            channels: config.channels(),
+            sample_rate: config.sample_rate().0,
+            sample_format: config.sample_format().to_string(),
+        }
     }
 
     fn start_input(
         host: &cpal::Host,
         tx: SyncSender<(u64, Vec<i16>)>,
         epoch: Arc<AtomicU64>,
-    ) -> Result<(cpal::Stream, String), String> {
+    ) -> Result<OpenStream, String> {
         let device = host
             .default_input_device()
             .ok_or("マイクが見つかりません（接続とWindowsのサウンド設定を確認してね）")?;
-        let name = device.name().unwrap_or_else(|_| "マイク".into());
         let config = device.default_input_config().map_err(|e| e.to_string())?;
+        let identity = identity_of(&device, &config, "マイク");
         let channels = config.channels() as usize;
         let rate = config.sample_rate().0;
         let stream_config: cpal::StreamConfig = config.clone().into();
-        let err_fn = |e| eprintln!("マイク入力エラー: {e}");
+        let errored = Arc::new(AtomicBool::new(false));
+        // 形式ごとにコールバックの型が変わるのでマクロで展開する。
+        // どの形式でも f32 へ変換してから共通処理へ渡す
+        // （切替先デバイスの形式が違っても開けるように）。
+        macro_rules! build {
+            ($t:ty) => {{
+                let tx = tx.clone();
+                let epoch = epoch.clone();
+                let errored_flag = errored.clone();
+                device.build_input_stream(
+                    &stream_config,
+                    move |data: &[$t], _| {
+                        // コールバックは絶対にブロックしない。キューが満杯なら捨てる。
+                        let epoch = epoch.load(Ordering::SeqCst);
+                        let f: Vec<f32> = data
+                            .iter()
+                            .map(|s| cpal::Sample::to_sample::<f32>(*s))
+                            .collect();
+                        try_send_drop(&tx, (epoch, to_mono_48k(&f, channels, rate)));
+                    },
+                    move |e| {
+                        eprintln!("マイク入力エラー: {e}");
+                        errored_flag.store(true, Ordering::SeqCst);
+                    },
+                    None,
+                )
+            }};
+        }
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                &stream_config,
-                move |data: &[f32], _| {
-                    // コールバックは絶対にブロックしない。キューが満杯なら捨てる。
-                    let epoch = epoch.load(Ordering::SeqCst);
-                    try_send_drop(&tx, (epoch, to_mono_48k(data, channels, rate)));
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_input_stream(
-                &stream_config,
-                move |data: &[i16], _| {
-                    let epoch = epoch.load(Ordering::SeqCst);
-                    let f: Vec<f32> = data.iter().map(|s| *s as f32 / i16::MAX as f32).collect();
-                    try_send_drop(&tx, (epoch, to_mono_48k(&f, channels, rate)));
-                },
-                err_fn,
-                None,
-            ),
+            cpal::SampleFormat::I8 => build!(i8),
+            cpal::SampleFormat::I16 => build!(i16),
+            cpal::SampleFormat::I32 => build!(i32),
+            cpal::SampleFormat::I64 => build!(i64),
+            cpal::SampleFormat::U8 => build!(u8),
+            cpal::SampleFormat::U16 => build!(u16),
+            cpal::SampleFormat::U32 => build!(u32),
+            cpal::SampleFormat::U64 => build!(u64),
+            cpal::SampleFormat::F32 => build!(f32),
+            cpal::SampleFormat::F64 => build!(f64),
             _ => return Err("未対応のマイク形式です".into()),
         }
         .map_err(|e| e.to_string())?;
         stream
             .play()
             .map_err(|e| format!("マイクを開始できませんでした（権限が無い可能性）: {e}"))?;
-        Ok((stream, name))
+        Ok(OpenStream {
+            _stream: stream,
+            identity,
+            errored,
+        })
     }
 
-    fn start_output(host: &cpal::Host, playback: PlaybackBuffer) -> Result<cpal::Stream, String> {
+    fn start_output(host: &cpal::Host, playback: PlaybackBuffer) -> Result<OpenStream, String> {
         let device = host
             .default_output_device()
             .ok_or("スピーカーが見つかりません")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
+        let identity = identity_of(&device, &config, "スピーカー");
         let channels = config.channels() as usize;
         let rate = config.sample_rate().0;
         let stream_config: cpal::StreamConfig = config.clone().into();
-        let err_fn = |e| eprintln!("スピーカー出力エラー: {e}");
-        let mut pos = 0.0f64;
-        let step = 48_000.0 / rate as f64;
+        let errored = Arc::new(AtomicBool::new(false));
+        macro_rules! build {
+            ($t:ty) => {{
+                let playback = playback.clone();
+                let errored_flag = errored.clone();
+                let mut pos = 0.0f64;
+                let step = 48_000.0 / rate as f64;
+                device.build_output_stream(
+                    &stream_config,
+                    move |data: &mut [$t], _| {
+                        fill(data, channels, &playback, &mut pos, step, |s| {
+                            <$t as cpal::Sample>::from_sample(s)
+                        });
+                    },
+                    move |e| {
+                        eprintln!("スピーカー出力エラー: {e}");
+                        errored_flag.store(true, Ordering::SeqCst);
+                    },
+                    None,
+                )
+            }};
+        }
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => device.build_output_stream(
-                &stream_config,
-                move |data: &mut [f32], _| {
-                    fill(data, channels, &playback, &mut pos, step, |s| {
-                        s as f32 / i16::MAX as f32
-                    });
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_output_stream(
-                &stream_config,
-                move |data: &mut [i16], _| {
-                    fill(data, channels, &playback, &mut pos, step, |s| s);
-                },
-                err_fn,
-                None,
-            ),
+            cpal::SampleFormat::I8 => build!(i8),
+            cpal::SampleFormat::I16 => build!(i16),
+            cpal::SampleFormat::I32 => build!(i32),
+            cpal::SampleFormat::I64 => build!(i64),
+            cpal::SampleFormat::U8 => build!(u8),
+            cpal::SampleFormat::U16 => build!(u16),
+            cpal::SampleFormat::U32 => build!(u32),
+            cpal::SampleFormat::U64 => build!(u64),
+            cpal::SampleFormat::F32 => build!(f32),
+            cpal::SampleFormat::F64 => build!(f64),
             _ => return Err("未対応のスピーカー形式です".into()),
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(stream)
+        Ok(OpenStream {
+            _stream: stream,
+            identity,
+            errored,
+        })
     }
 
     fn fill<T: Copy>(
@@ -244,6 +597,46 @@ pub use device::{start, AudioIo};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identity(name: &str) -> DeviceIdentity {
+        DeviceIdentity {
+            name: name.into(),
+            channels: 2,
+            sample_rate: 48_000,
+            sample_format: "f32".into(),
+        }
+    }
+
+    #[test]
+    fn device_action_covers_switch_disappear_and_error() {
+        let a = identity("ヘッドセット");
+        let b = identity("内蔵マイク");
+        // 同じデバイス・エラーなし: そのまま
+        assert_eq!(device_action(Some(&a), Some(&a), false), DeviceAction::Keep);
+        // 既定デバイスが変わった: 開き直す
+        assert_eq!(
+            device_action(Some(&a), Some(&b), false),
+            DeviceAction::Reopen
+        );
+        // 同じ名前でも形式が変わったら開き直す
+        let mut a2 = a.clone();
+        a2.sample_rate = 44_100;
+        assert_eq!(
+            device_action(Some(&a), Some(&a2), false),
+            DeviceAction::Reopen
+        );
+        // ストリームエラー（消失等）: 開き直す
+        assert_eq!(
+            device_action(Some(&a), Some(&a), true),
+            DeviceAction::Reopen
+        );
+        // デバイス消失: 閉じて再出現を待つ
+        assert_eq!(device_action(Some(&a), None, true), DeviceAction::Close);
+        // 再出現: 開く
+        assert_eq!(device_action(None, Some(&a), false), DeviceAction::Reopen);
+        // ずっと無い: 何もしない
+        assert_eq!(device_action(None, None, false), DeviceAction::Keep);
+    }
 
     #[test]
     fn stereo_44k_to_mono_48k() {
