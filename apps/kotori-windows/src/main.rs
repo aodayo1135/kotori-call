@@ -34,6 +34,84 @@ const MUTED: egui::Color32 = egui::Color32::from_rgb(122, 114, 104);
 const LEAF: egui::Color32 = egui::Color32::from_rgb(95, 122, 94);
 const NEST: egui::Color32 = egui::Color32::from_rgb(166, 124, 82);
 
+/// 日本語フォント候補（優先順）。Windows 11 標準の游ゴシック→メイリオ→
+/// MS ゴシック。exeにフォントを同梱せず、OSのフォントを起動時に読むので
+/// exeサイズは増えない（軽さ維持）。
+const JAPANESE_FONT_FILES: &[&str] = &[
+    "YuGothM.ttc",  // 游ゴシック Medium（Windows 10/11 標準）
+    "YuGothR.ttc",  // 游ゴシック Regular
+    "meiryo.ttc",   // メイリオ
+    "msgothic.ttc", // MS ゴシック
+    "BIZ-UDGothicR.ttc",
+];
+/// 絵文字フォント候補（🐦🟢🎙などの表示用）。
+const EMOJI_FONT_FILES: &[&str] = &["seguiemj.ttf"];
+
+/// フォントを探すディレクトリ候補。Windowsは %WINDIR%\Fonts が本命。
+fn font_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(windir) = std::env::var("WINDIR") {
+        dirs.push(std::path::PathBuf::from(windir).join("Fonts"));
+    }
+    dirs.push(std::path::PathBuf::from(r"C:\Windows\Fonts"));
+    // 開発用フォールバック（Linux/macOSで起動した場合）
+    dirs.push(std::path::PathBuf::from("/usr/share/fonts"));
+    dirs.push(std::path::PathBuf::from("/System/Library/Fonts"));
+    dirs
+}
+
+/// 候補ファイル名のうち最初に存在するものを返す。
+fn first_existing_font(
+    dirs: &[std::path::PathBuf],
+    file_names: &[&str],
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    file_names.iter().find_map(|name| {
+        dirs.iter()
+            .map(|dir| dir.join(name))
+            .find(|path| exists(path))
+    })
+}
+
+/// OSの日本語フォントを egui に登録する。egui既定フォントには日本語グリフが
+/// 無く、そのままだと全部□（豆腐）になるため必須。
+/// 見つからなければ既定のまま（起動は止めない）。
+fn install_japanese_fonts(ctx: &egui::Context) {
+    let dirs = font_dirs();
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded = false;
+    if let Some(path) = first_existing_font(&dirs, JAPANESE_FONT_FILES, |p| p.is_file()) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts.font_data.insert(
+                "kotori-japanese".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
+            // 日本語を最優先に（英数字も游ゴシックで統一され見た目が揃う）
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.insert(0, "kotori-japanese".to_owned());
+            }
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.push("kotori-japanese".to_owned());
+            }
+            loaded = true;
+        }
+    }
+    if let Some(path) = first_existing_font(&dirs, EMOJI_FONT_FILES, |p| p.is_file()) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts
+                .font_data
+                .insert("kotori-emoji".to_owned(), egui::FontData::from_owned(bytes));
+            for family in fonts.families.values_mut() {
+                family.push("kotori-emoji".to_owned());
+            }
+            loaded = true;
+        }
+    }
+    if loaded {
+        ctx.set_fonts(fonts);
+    }
+}
+
 fn apply_kotori_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
     visuals.panel_fill = BG;
@@ -126,6 +204,7 @@ fn main() -> eframe::Result<()> {
         "Kotori Call",
         options,
         Box::new(|cc| {
+            install_japanese_fonts(&cc.egui_ctx);
             apply_kotori_theme(&cc.egui_ctx);
             Ok(Box::new(KotoriApp::default()))
         }),
@@ -1036,5 +1115,47 @@ impl eframe::App for KotoriApp {
         });
         // イベントを拾うため定期的に再描画（軽く）
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn picks_yu_gothic_first_when_present() {
+        let dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
+        let picked = first_existing_font(&dirs, JAPANESE_FONT_FILES, |_| true).unwrap();
+        assert!(picked.ends_with("YuGothM.ttc"));
+    }
+
+    #[test]
+    fn falls_back_to_meiryo_when_yu_gothic_missing() {
+        let dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
+        let picked = first_existing_font(&dirs, JAPANESE_FONT_FILES, |p| {
+            p.ends_with("meiryo.ttc") || p.ends_with("msgothic.ttc")
+        })
+        .unwrap();
+        assert!(picked.ends_with("meiryo.ttc"));
+    }
+
+    #[test]
+    fn returns_none_when_no_japanese_font() {
+        let dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
+        assert!(first_existing_font(&dirs, JAPANESE_FONT_FILES, |_| false).is_none());
+    }
+
+    #[test]
+    fn searches_all_dirs_in_order() {
+        let dirs = vec![
+            std::path::PathBuf::from(r"D:\Fonts"),
+            std::path::PathBuf::from(r"C:\Windows\Fonts"),
+        ];
+        let picked = first_existing_font(&dirs, JAPANESE_FONT_FILES, |p| {
+            p.to_string_lossy().contains("Windows") && p.ends_with("YuGothM.ttc")
+        })
+        .unwrap();
+        assert!(picked.to_string_lossy().contains("Windows"));
+        assert!(picked.ends_with("YuGothM.ttc"));
     }
 }
