@@ -1,18 +1,58 @@
-//! Windows exe に小鳥と巣のアイコンを埋め込む。
+//! Windows exe に小鳥と巣のアイコンとバージョン情報を埋め込む。
 //! .ico はバイナリをリポジトリに置かず、ここで生成する（軽く・差分も小さい）。
 
 fn main() {
+    // アイコン生成コードやバージョン（Cargo.toml）が変わったら埋め直す。
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     #[cfg(windows)]
-    {
-        let out = std::env::var("OUT_DIR").expect("OUT_DIR");
-        let ico_path = std::path::Path::new(&out).join("kotori.ico");
-        std::fs::write(&ico_path, make_ico()).expect("write ico");
-        let mut res = winresource::WindowsResource::new();
-        res.set_icon(ico_path.to_str().expect("ico path"));
-        if let Err(e) = res.compile() {
-            println!("cargo:warning=icon embed failed: {e}");
-        }
+    embed_windows_resources();
+}
+
+/// アイコン＋バージョン情報を exe に埋め込む。
+/// 失敗したら警告で流さずビルド自体を失敗させる。アイコン無し・
+/// バージョン情報無しの exe が黙って配布される方が困るため。
+#[cfg(windows)]
+fn embed_windows_resources() {
+    let out = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let ico_path = std::path::Path::new(&out).join("kotori.ico");
+    std::fs::write(&ico_path, make_ico()).expect("write ico");
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon(ico_path.to_str().expect("ico path"));
+    // Explorer のプロパティ「詳細」に出る情報。文字列は rc.exe の
+    // コードページ問題を避けるため ASCII にしておく。
+    res.set("ProductName", "Kotori Call");
+    res.set(
+        "FileDescription",
+        "Kotori Call - lightweight voice call and screen sharing",
+    );
+    res.set("InternalName", "kotori-call");
+    res.set("OriginalFilename", "kotori-call.exe");
+    res.set("ProductVersion", &version);
+    res.set("FileVersion", &version);
+    let packed = pack_version(&version);
+    res.set_version_info(winresource::VersionInfo::FILEVERSION, packed);
+    res.set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed);
+    if let Err(e) = res.compile() {
+        panic!("Windowsリソース（アイコン／バージョン情報）の埋め込みに失敗しました: {e}");
     }
+}
+
+/// "0.1.0" のようなバージョン文字列を VERSIONINFO の u64 形式
+/// （major<<48 | minor<<32 | patch<<16）に詰める。
+/// プレリリース表記（"0.1.0-beta"）の末尾は数字部分だけ使う。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pack_version(version: &str) -> u64 {
+    let mut parts = [0u64; 3];
+    for (i, component) in version.split('.').take(3).enumerate() {
+        let digits: String = component
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        parts[i] = digits.parse().unwrap_or(0);
+    }
+    (parts[0] << 48) | (parts[1] << 32) | (parts[2] << 16)
 }
 
 /// 64x64・32bpp の ICO（BMP形式）を生成する。配色は本体に寄せた生成り/葉っぱ/巣。

@@ -59,5 +59,30 @@ cp -R "$APP_PATH" "$BUILD_DIR/Payload/"
 ditto -c -k --sequesterRsrc --keepParent "$BUILD_DIR/Payload" "$IPA_PATH"
 rm -rf "$BUILD_DIR/Payload"
 
+# 4. IPA の中身を検証（Info.plist / アイコンが欠けた壊れたIPAを
+#    成功として出さない）。アイコンは通常 Assets.car に入り、
+#    場合により AppIcon*.png も同梱される。
+verify_ipa() {
+  local listing
+  if [ ! -s "$IPA_PATH" ]; then
+    echo "error: IPA が空です: $IPA_PATH" >&2
+    return 1
+  fi
+  listing="$(unzip -l "$IPA_PATH")"
+  if ! grep -q "Payload/KotoriCall\.app/Info\.plist" <<<"$listing"; then
+    echo "error: IPA 内に Payload/KotoriCall.app/Info.plist がありません" >&2
+    return 1
+  fi
+  if ! grep -Eq "Payload/KotoriCall\.app/(Assets\.car|AppIcon[^/]*\.png)" <<<"$listing"; then
+    echo "error: IPA 内にアプリアイコン（Assets.car / AppIcon*.png）がありません" >&2
+    return 1
+  fi
+}
+if ! verify_ipa; then
+  rm -f "$IPA_PATH"
+  exit 1
+fi
+echo "verified: IPA 内に Info.plist とアイコンを確認"
+
 echo "built: $IPA_PATH"
 echo "⚠️ 未署名IPAです。通常のiPadにはそのまま入りません（AltStore等での再署名が必要）。"

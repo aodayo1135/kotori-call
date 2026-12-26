@@ -18,9 +18,11 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.util.TypedValue
 import android.view.View
@@ -35,6 +37,7 @@ import android.widget.Toast
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
 /**
@@ -71,10 +74,24 @@ class MainActivity : Activity() {
     @Volatile private var leaving = false
     /** マイク権限待ちの「部屋を作る」か（許可後に生成コードで入室する）。 */
     private var pendingCreate = false
+    /** 通知権限は1回の起動で1度だけ聞く（拒否後に毎回聞き直さない）。 */
+    private var notificationPermissionAsked = false
     @Volatile private var muted = false
-    @Volatile private var audioRunning = false
+    /**
+     * 音声スレッドの世代番号。開始のたびに新しい世代を発行し、停止で
+     * 世代を進めて古いスレッドを無効化する。退出→すぐ再入室しても
+     * 古いマイク/再生スレッドが新しい通話へ混ざらない（読み取りで
+     * ブロック中の古いスレッドも、戻った時点で世代不一致で捨てる）。
+     */
+    private val audioGeneration = AtomicInteger(0)
     private var micThread: Thread? = null
     private var playbackThread: Thread? = null
+    /** 画面共有の同意画面を表示中（連打で同意画面を重ねない）。 */
+    private var shareConsentPending = false
+    /** 共有停止を要求済みで、サービス側の停止完了を待っている。 */
+    private var shareStopPending = false
+    /** 共有開始の見張り期限（uptimeMillis）。過ぎても始まらなければ失敗扱い。 */
+    private var shareStartDeadlineMs = 0L
     private var remoteBitmap: Bitmap? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -286,13 +303,13 @@ class MainActivity : Activity() {
         uiHandler.removeCallbacks(uiTick)
         if (isFinishing) {
             stopAudioThreads()
-            if (CallService.isSharing) {
-                CallService.stopShare(this)
-            }
-            if (nativeOk && joined) {
+            // 音声のみでも前面サービスが動いているので必ず止める。
+            CallService.stopCall(this)
+            if (nativeOk && (joined || joining)) {
                 Thread { NativeBridge.leaveRoom() }.start()
             }
             joined = false
+            joining = false
         }
         super.onDestroy()
     }
@@ -307,19 +324,38 @@ class MainActivity : Activity() {
             joined = false
             muted = false
             stopAudioThreads()
-            if (CallService.isSharing) {
-                CallService.stopShare(this)
-            }
+            CallService.stopCall(this)
+            shareStopPending = false
             roomCodeLabel.text = ""
             remoteView.setImageBitmap(null)
             remoteBitmap = null
             toast("切断されました")
         }
+        // 前面サービス／画面共有の開始失敗はサービス側からここで拾って表示する。
+        CallService.consumeError()?.let { message ->
+            localMessage.text = message
+            toast("うまくいきませんでした")
+        }
+        // 共有停止が完了したら連打防止を解除する。
+        if (shareStopPending && !CallService.isSharing && !CallService.isShareStarting) {
+            shareStopPending = false
+        }
+        // 共有開始が長時間返らなければ失敗として表示し、ボタンを戻す。
+        if (CallService.isShareStarting && !CallService.isSharing &&
+            shareStartDeadlineMs > 0L &&
+            SystemClock.uptimeMillis() > shareStartDeadlineMs
+        ) {
+            shareStartDeadlineMs = 0L
+            CallService.resetShareStarting()
+            localMessage.text = "⚠ 画面共有を開始できませんでした。もう一度「画面を共有」を押してね"
+            toast("画面共有を開始できませんでした")
+        }
+        if (CallService.isSharing) {
+            shareStartDeadlineMs = 0L
+        }
         // ルームコード入力で招待コピーの有効/無効が追従するよう毎回更新する
         updateButtons()
         status.text = NativeBridge.statusText()
-        // 共有状態はサービス側が正（システムUIから止められた場合に追従する）
-        shareButton.text = if (CallService.isSharing) "画面共有を止める" else "画面を共有"
 
         val frame = NativeBridge.pollVideoFrame() ?: return
         val width = NativeBridge.videoWidth()
@@ -338,12 +374,28 @@ class MainActivity : Activity() {
 
     private fun updateButtons() {
         createButton.isEnabled = nativeOk && !joined && !joining && !leaving
-        copyButton.isEnabled = roomInput.text.toString().trim().isNotEmpty()
+        // 招待コピーは入室中（部屋を作った直後）にも使うので無効化しない。
+        copyButton.isEnabled = normalizeRoomCode(roomInput.text.toString()).length >= 4
         joinButton.isEnabled = nativeOk && !joined && !joining && !leaving
         leaveButton.isEnabled = nativeOk && joined && !leaving
         muteButton.isEnabled = nativeOk && joined && !leaving
         muteButton.text = if (muted) "ミュート解除" else "ミュート"
-        shareButton.isEnabled = nativeOk && joined && !leaving
+        // 共有は同意画面表示中・開始中・停止中は連打できないようにする。
+        // 共有状態はサービス側が正（システムUIから止められた場合に追従する）。
+        shareButton.isEnabled = nativeOk && joined && !leaving &&
+            !shareConsentPending && !CallService.isShareStarting && !shareStopPending
+        shareButton.text = when {
+            CallService.isShareStarting -> "共有を開始中…"
+            shareStopPending -> "共有を止めています…"
+            CallService.isSharing -> "画面共有を止める"
+            else -> "画面を共有"
+        }
+        // 入室中（接続中含む）は接続先を変えられないよう入力欄と貼り付けを止める。
+        val inputsEnabled = !joined && !joining && !leaving
+        serverInput.isEnabled = inputsEnabled
+        roomInput.isEnabled = inputsEnabled
+        nameInput.isEnabled = inputsEnabled
+        pasteInviteButton.isEnabled = inputsEnabled
     }
 
     private fun toast(message: String) {
@@ -352,26 +404,53 @@ class MainActivity : Activity() {
 
     // ---- 入室 / 退出 ----
 
-    /** 部屋を作る: 秘密コードを生成し、ログイン不要モードでそのまま入室する。 */
-    private fun onCreateClicked() {
-        serverInput.setText(PUBLIC_SIGNALING_URL)
+    /**
+     * 通話に必要な実行時権限が揃っているか確認し、足りなければまとめて
+     * リクエストする。マイクに加え、Android 13+ では通話中通知のための
+     * POST_NOTIFICATIONS もここで聞く（通知が拒否されても通話自体は続ける）。
+     * 揃っていれば true（そのまま進んでよい）、リクエストしたら false。
+     */
+    private fun ensureCallPermissions(): Boolean {
+        val missing = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
+            missing.add(Manifest.permission.RECORD_AUDIO)
+        }
+        // POST_NOTIFICATIONS は Android 13 (API 33) 以降の実行時権限。
+        // 定数はコンパイル時に埋め込まれるので古い端末でも参照は安全で、
+        // 実際にリクエストするのは API 33+ の分岐内だけ。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !notificationPermissionAsked &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+            notificationPermissionAsked = true
+        }
+        if (missing.isEmpty()) return true
+        requestPermissions(missing.toTypedArray(), REQ_CALL_PERMISSIONS)
+        return false
+    }
+
+    /** 部屋を作る: 秘密コードを生成し、ログイン不要モードでそのまま入室する。 */
+    private fun onCreateClicked() {
+        serverInput.setText(PUBLIC_SIGNALING_URL)
+        if (!ensureCallPermissions()) {
             pendingCreate = true
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO)
             return
         }
         createRoom()
     }
 
     private fun createRoom() {
+        if (!nativeOk || joined || joining || leaving) return
         val code = NativeBridge.generateRoomCode()
         roomInput.setText(code)
         roomCodeLabel.text = code
-        copyInvite()
-        toast("招待文をコピーしました。友達に送ってね（ログイン不要）")
-        joinRoom()
+        // 招待文のコピーと「コピーしました」表示は入室成功後にする。
+        // 先にコピー済みに見せると、入室失敗時に使えない招待を送ってしまう。
+        joinRoom(createdRoom = true)
     }
 
     private fun onCopyClicked() {
@@ -379,32 +458,72 @@ class MainActivity : Activity() {
         toast("招待文をコピーしました")
     }
 
+    /** ルームコードの正規化: 小文字→大文字、ハイフンと空白を取り除く。 */
+    private fun normalizeRoomCode(raw: String): String =
+        raw.filter { !it.isWhitespace() && it != '-' }.uppercase()
+
+    /**
+     * 招待文からルームコードを取り出す。
+     * 数字を1つも含まない20文字コードや、小文字・ハイフン区切りの
+     * コードでも読めるようにする（生成側の文字集合では数字なしもありうる）。
+     */
+    private fun extractRoomCode(text: String): String? {
+        val codePattern = Regex("[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
+        // 「ルームコード: XXXX」のラベル付きを最優先する。
+        val labeled = Regex("ルームコード\\s*[:：]?\\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)")
+            .find(text)?.groupValues?.getOrNull(1)
+        if (labeled != null) {
+            val normalized = normalizeRoomCode(labeled)
+            if (normalized.length in 4..32) return normalized
+        }
+        // ラベルが無ければ候補を採点する。20文字コードを最優先し、
+        // 数字なしの短い英単語（Call 等）は誤検出を避けて拾わない。
+        var best: String? = null
+        var bestScore = -1
+        for (match in codePattern.findAll(text)) {
+            val raw = match.value
+            val normalized = normalizeRoomCode(raw)
+            if (normalized.length !in 4..32) continue
+            if (normalized == "KOTORI" || normalized == "CALL") continue
+            val hasDigit = normalized.any { it.isDigit() }
+            val hasLetter = normalized.any { it.isLetter() }
+            val hyphenated = raw.contains('-')
+            if (!hasDigit && normalized.length < 12 && !hyphenated) continue
+            var score = normalized.length
+            if (normalized.length == 20) score += 1000
+            if (hasDigit && hasLetter) score += 100
+            if (hyphenated) score += 50
+            if (score > bestScore) {
+                bestScore = score
+                best = normalized
+            }
+        }
+        return best
+    }
+
     /** クリップボードの招待文からサーバーURLとルームコードを読み取る。 */
     private fun onPasteInviteClicked() {
+        if (joined || joining || leaving) return
         val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
         val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
         val server = Regex("(?:wss?|mqtts?)://[^\\s、。]+").find(text)?.value
+            ?.trimEnd('。', '、', ',', '.', '）', ')', '】', '」', '"', '\'')
         val rest = if (server != null) text.replace(server, " ") else text
-        val code = Regex("[A-Za-z0-9]{4,32}").findAll(rest)
-            .map { it.value }
-            .filter { w ->
-                w.any { it.isDigit() } && w.any { it.isUpperCase() } &&
-                    !w.equals("Kotori", ignoreCase = true)
+        val code = extractRoomCode(rest)
+        if (code != null) {
+            if (server != null) {
+                serverInput.setText(server)
             }
-            .maxByOrNull { it.length }
-        if (server != null && code != null) {
-            serverInput.setText(server)
-            roomInput.setText(code.uppercase())
+            roomInput.setText(code)
             toast("招待を読み取りました。「部屋に入る」を押してね")
         } else {
-            toast("招待文からサーバーとコードを読み取れませんでした")
+            toast("招待文からコードを読み取れませんでした")
         }
         updateButtons()
     }
 
     private fun copyInvite() {
-
-        val code = roomInput.text.toString().trim()
+        val code = normalizeRoomCode(roomInput.text.toString())
         if (code.isEmpty()) return
         val serverUrl = serverInput.text.toString().trim()
         val invite = "Kotori Callで話そう🐦 サーバー: $serverUrl ルームコード: $code"
@@ -421,35 +540,67 @@ class MainActivity : Activity() {
             toast("ルームコードを入力してください")
             return
         }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO)
+        if (!ensureCallPermissions()) {
+            pendingCreate = false
             return
         }
         joinRoom()
     }
 
-    private fun joinRoom() {
+    private fun joinRoom(createdRoom: Boolean = false) {
         if (!nativeOk || joined || joining || leaving) return
         val serverUrl = serverInput.text.toString().trim()
-        val roomCode = roomInput.text.toString().trim()
+        val roomCode = normalizeRoomCode(roomInput.text.toString())
+        roomInput.setText(roomCode)
         val displayName = nameInput.text.toString().trim().ifEmpty { "ゲスト" }
         joining = true
         updateButtons()
+        // 音声のみ通話でも前面サービス（microphone）を入室時から開始する。
+        // 接続待ちの間に画面を閉じられてもプロセスとマイクを守るため、
+        // 接続完了を待たず、まだ前面にいる今のうちに開始する。
+        if (!CallService.startCall(this)) {
+            localMessage.text = CallService.consumeError()
+                ?: "⚠ 通話中の前面サービスを開始できませんでした。画面を閉じると音声が切れる場合があります"
+        }
         // joinRoom は接続完了までブロックするので別スレッドで呼ぶ
         Thread {
             val ok = NativeBridge.joinRoom(serverUrl, roomCode, displayName)
             runOnUiThread {
                 joining = false
+                if (isFinishing || isDestroyed) {
+                    // 接続中に画面が閉じられたら、通話も前面サービスも残さない。
+                    joined = false
+                    CallService.stopCall(this)
+                    if (ok) {
+                        Thread { NativeBridge.leaveRoom() }.start()
+                    }
+                    return@runOnUiThread
+                }
                 joined = ok
                 if (ok) {
-                    localMessage.text = ""
+                    // 前面サービスの開始失敗警告は入室成功で消さない。
+                    if (!localMessage.text.contains("前面サービス")) {
+                        localMessage.text = ""
+                    }
                     roomCodeLabel.text = roomCode
                     muted = false
                     NativeBridge.setMuted(false)
                     startAudioThreads()
+                    if (createdRoom) {
+                        // 入室できてから初めて招待文をコピー済みにする。
+                        copyInvite()
+                        toast("招待文をコピーしました。友達に送ってね（ログイン不要）")
+                    }
                 } else {
+                    CallService.stopCall(this)
+                    if (createdRoom) {
+                        // 部屋を作れなかったのに「招待コピー済み」に見せない。
+                        roomCodeLabel.text = ""
+                        localMessage.text =
+                            "⚠ 部屋を作れませんでした。招待文はコピーしていません。もう一度「部屋を作る」を押してね"
+                    } else {
+                        localMessage.text = "⚠ 接続できませんでした。招待文と回線を確認してもう一度試してね"
+                    }
                     toast("接続できませんでした")
                 }
                 updateButtons()
@@ -463,9 +614,10 @@ class MainActivity : Activity() {
         leaving = true
         muted = false
         stopAudioThreads()
-        if (CallService.isSharing) {
-            CallService.stopShare(this)
-        }
+        // 退出で前面サービスも止める（共有中でも一緒に止まる）。
+        CallService.stopCall(this)
+        shareStopPending = false
+        shareStartDeadlineMs = 0L
         roomCodeLabel.text = ""
         remoteView.setImageBitmap(null)
         remoteBitmap = null
@@ -490,10 +642,22 @@ class MainActivity : Activity() {
     // ---- 画面共有 ----
 
     private fun onShareClicked() {
+        // 同意画面表示中・開始中・停止中の連打は受け付けない。
+        if (shareConsentPending || CallService.isShareStarting || shareStopPending) return
         if (CallService.isSharing) {
-            CallService.stopShare(this)
+            shareStopPending = true
+            updateButtons()
+            if (!CallService.stopShare(this)) {
+                shareStopPending = false
+                localMessage.text = CallService.consumeError()
+                    ?: "⚠ 画面共有を止められませんでした。もう一度押してね"
+                updateButtons()
+            }
             return
         }
+        if (!joined || leaving) return
+        shareConsentPending = true
+        updateButtons()
         val manager = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
         startActivityForResult(manager.createScreenCaptureIntent(), REQ_CAPTURE)
@@ -503,13 +667,25 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_CAPTURE) return
-        if (resultCode == RESULT_OK && data != null) {
-            // 同意結果は前面サービスへ渡し、サービス側で VirtualDisplay を作る
-            CallService.startShare(this, resultCode, data)
+        shareConsentPending = false
+        if (resultCode == RESULT_OK && data != null && joined && !leaving) {
+            // 同意結果は前面サービスへ渡し、サービス側で VirtualDisplay を作る。
+            // 開始失敗はサービス側から consumeError 経由で UI に出る。
+            shareStartDeadlineMs = SystemClock.uptimeMillis() + SHARE_START_TIMEOUT_MS
+            if (!CallService.startShare(this, resultCode, data)) {
+                shareStartDeadlineMs = 0L
+                localMessage.text = CallService.consumeError()
+                    ?: "⚠ 画面共有を開始できませんでした。もう一度「画面を共有」を押してね"
+                toast("画面共有を開始できませんでした")
+            }
+        } else if (resultCode == RESULT_OK) {
+            // 同意画面の間に退出していたら共有は始めない。
+            localMessage.text = "⚠ 退出したため画面共有は開始しませんでした"
         } else {
             localMessage.text = "⚠ 画面共有が許可されませんでした。共有するには同意画面で「今すぐ開始」を選んでね"
             toast("画面共有が許可されませんでした")
         }
+        updateButtons()
     }
 
     override fun onRequestPermissionsResult(
@@ -518,16 +694,26 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_AUDIO) {
-            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-                if (pendingCreate) {
-                    pendingCreate = false
+        if (requestCode == REQ_CALL_PERMISSIONS) {
+            // grantResults の並びに依存せず、現在の許可状態で判定する。
+            val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            val create = pendingCreate
+            pendingCreate = false
+            if (micGranted) {
+                // 通知だけ拒否されても通話は始める（通知が出ない旨だけ伝える）。
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    toast("通知が許可されていないため、通話中の通知は表示されません")
+                }
+                if (create) {
                     createRoom()
                 } else {
                     joinRoom()
                 }
             } else {
-                pendingCreate = false
                 localMessage.text =
                     "⚠ マイクの許可がないと声が届きません。設定 > アプリ > Kotori Call > 権限 > マイク を許可して、もう一度押してね"
                 toast("マイク権限が必要です")
@@ -538,16 +724,19 @@ class MainActivity : Activity() {
     // ---- マイク / スピーカー ----
 
     private fun startAudioThreads() {
-        stopAudioThreads()
+        // 新しい世代を発行する。古い世代のスレッドは次に目覚めた時点で
+        // 世代不一致となり、何も送らずに終わる（二重送信・二重再生防止）。
+        val generation = audioGeneration.incrementAndGet()
         val audioManager = getSystemService(AudioManager::class.java)
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        audioRunning = true
-        micThread = Thread({ micLoop() }, "kotori-mic").apply { start() }
-        playbackThread = Thread({ playbackLoop() }, "kotori-playback").apply { start() }
+        micThread = Thread({ micLoop(generation) }, "kotori-mic").apply { start() }
+        playbackThread = Thread({ playbackLoop(generation) }, "kotori-playback").apply { start() }
     }
 
     private fun stopAudioThreads() {
-        audioRunning = false
+        // 世代を進めて既存スレッドを無効化する（参照を切るだけでは
+        // ブロック中の古いスレッドが生き残って二重化しうる）。
+        audioGeneration.incrementAndGet()
         micThread = null
         playbackThread = null
         val audioManager = getSystemService(AudioManager::class.java)
@@ -556,15 +745,20 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun isCurrentGeneration(generation: Int): Boolean =
+        audioGeneration.get() == generation
+
     /** マイク 48kHz モノラル PCM16 を 20ms 単位で Rust へ送る。 */
-    private fun micLoop() {
+    private fun micLoop(generation: Int) {
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuffer <= 0) {
-            runOnUiThread { localMessage.text = "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね"; toast("マイクを初期化できません") }
+            if (isCurrentGeneration(generation)) {
+                runOnUiThread { localMessage.text = "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね"; toast("マイクを初期化できません") }
+            }
             return
         }
         val recorder = try {
@@ -580,19 +774,25 @@ class MainActivity : Activity() {
                 .setBufferSizeInBytes(max(minBuffer, FRAME_SAMPLES * 2 * 4))
                 .build()
         } catch (e: Exception) {
-            runOnUiThread { localMessage.text = "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね"; toast("マイクを初期化できません") }
+            if (isCurrentGeneration(generation)) {
+                runOnUiThread { localMessage.text = "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね"; toast("マイクを初期化できません") }
+            }
             return
         }
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
-            runOnUiThread { localMessage.text = "⚠ マイクを初期化できません（48kHz非対応の可能性）"; toast("マイクを初期化できません") }
+            if (isCurrentGeneration(generation)) {
+                runOnUiThread { localMessage.text = "⚠ マイクを初期化できません（48kHz非対応の可能性）"; toast("マイクを初期化できません") }
+            }
             return
         }
         try {
             recorder.startRecording()
             val buffer = ShortArray(FRAME_SAMPLES)
-            while (audioRunning) {
+            while (isCurrentGeneration(generation)) {
                 val read = recorder.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                // 読み取りで待っている間に退出・再入室していたら捨てる。
+                if (!isCurrentGeneration(generation)) break
                 if (read > 0 && !muted) {
                     NativeBridge.sendAudioPcm(
                         if (read == buffer.size) buffer else buffer.copyOf(read)
@@ -614,7 +814,7 @@ class MainActivity : Activity() {
     }
 
     /** Rust から再生用PCMを取り出して 48kHz モノラルで鳴らす。 */
-    private fun playbackLoop() {
+    private fun playbackLoop(generation: Int) {
         val minBuffer = AudioTrack.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -648,7 +848,7 @@ class MainActivity : Activity() {
         }
         try {
             track.play()
-            while (audioRunning) {
+            while (isCurrentGeneration(generation)) {
                 val pcm = NativeBridge.pollAudioPcm()
                 if (pcm.isEmpty()) {
                     Thread.sleep(10)
@@ -734,8 +934,9 @@ class MainActivity : Activity() {
             return first == 100 && second in 64..127
         }
 
-        private const val REQ_AUDIO = 1
+        private const val REQ_CALL_PERMISSIONS = 1
         private const val REQ_CAPTURE = 2
+        private const val SHARE_START_TIMEOUT_MS = 10_000L
         private const val SAMPLE_RATE = 48_000
         private const val FRAME_SAMPLES = 960 // 20ms
         private const val UI_TICK_MS = 50L

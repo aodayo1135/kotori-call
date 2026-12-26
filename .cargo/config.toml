@@ -3,3 +3,12 @@
 # ポリシー下限を指定して全プラットフォーム（CI含む）で通す。
 [env]
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+
+# Windows (MSVC) では C ランタイムを静的リンクし、配布 exe が
+# VCRUNTIME140.dll（Visual C++ 再頒布可能パッケージ）に依存しないようにする。
+# target 指定なので Linux / macOS / Android / iOS のビルドには影響しない。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

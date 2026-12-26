@@ -1,8 +1,10 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @StateObject private var model = CallViewModel()
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -10,6 +12,10 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     header
+                    // お知らせはスクロールしなくても見えるよう最上部に出す。
+                    if model.message != nil || model.micPermissionDenied {
+                        messageBanner
+                    }
                     if model.isInRoom {
                         roomCard
                         participantsCard
@@ -22,12 +28,6 @@ struct ContentView: View {
                         joinCard
                     }
                     tailscaleCard
-                    if let message = model.message {
-                        Text(message)
-                            .font(.footnote)
-                            .foregroundColor(KotoriTheme.nest)
-                            .multilineTextAlignment(.center)
-                    }
                     Text(model.coreVersion)
                         .font(.caption2)
                         .foregroundColor(KotoriTheme.muted)
@@ -38,6 +38,12 @@ struct ContentView: View {
             }
         }
         .foregroundColor(KotoriTheme.ink)
+        .onChange(of: scenePhase) { newPhase in
+            // 設定アプリでマイクを許可して戻ったら案内を消す。
+            if newPhase == .active {
+                model.refreshMicPermission()
+            }
+        }
     }
 
     // MARK: - 部品
@@ -51,6 +57,32 @@ struct ContentView: View {
                 .foregroundColor(KotoriTheme.muted)
         }
         .padding(.top, 12)
+    }
+
+    private var messageBanner: some View {
+        card {
+            VStack(spacing: 10) {
+                if let message = model.message {
+                    Text(message)
+                        .font(.footnote.bold())
+                        .foregroundColor(KotoriTheme.nest)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                }
+                if model.micPermissionDenied {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(url)
+                        }
+                    } label: {
+                        Text("設定アプリを開いてマイクを許可する")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(KotoriButtonStyle(background: KotoriTheme.nest))
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
     }
 
     private var joinCard: some View {

@@ -19,6 +19,10 @@
 	<!-- マイク権限の説明（通話の声を送るため） -->
 	<key>NSMicrophoneUsageDescription</key>
 	<string>通話であなたの声を友達に送るためにマイクを使います。</string>
+	<!-- LAN/Tailscale内のサーバーへつなぐ予備方式で必要。
+	     無いとローカルネットワーク接続が無言で失敗する。 -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>同じWi-Fi内の友達やサーバーとつながるためにローカルネットワークを使います。</string>
 	<!-- 通話中に他のアプリへ移っても声が途切れないよう背景音声を許可 -->
 	<key>UIBackgroundModes</key>
 	<array>

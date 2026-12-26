@@ -8,6 +8,7 @@
     <!-- Android 14+ では前面サービスの種別ごとの権限が必要。Android 9 では無視される。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Android 13+ では実行時リクエストも必要（MainActivity が入室時に聞く）。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
@@ -18,11 +19,13 @@
         android:allowBackup="false"
         android:extractNativeLibs="true">
 
-        <!-- 回転でActivityが作り直されて通話が切れないようにする -->
+        <!-- 回転や文字サイズ・テーマ変更等でActivityが作り直されて
+             通話が切れないようにする。通知タップでも既存画面へ戻る。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|keyboardHidden">
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden|fontScale|locale|uiMode|screenLayout|smallestScreenSize|density">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import UIKit
 
@@ -20,12 +21,18 @@ final class CallViewModel: ObservableObject {
     @Published private(set) var isMuted = false
     @Published private(set) var remoteImage: UIImage?
     @Published var message: String?
+    /// マイク許可が拒否されている（設定アプリへの案内ボタンを出す）。
+    @Published private(set) var micPermissionDenied = false
 
     let coreVersion = NativeBridge.version
 
     private let audio = AudioEngine()
     private var statusTimer: Timer?
     private var videoTimer: Timer?
+    /// 相手画面の最終フレーム受信時刻。共有停止・退出の通知口が
+    /// Rust 側に無いため、フレームが止まって一定時間で画面を消す。
+    private var lastRemoteFrameAt: Date?
+    private static let remoteImageTimeout: TimeInterval = 3.0
 
     init() {
         displayName = UserDefaults.standard.string(forKey: "displayName") ?? ""
@@ -74,8 +81,9 @@ final class CallViewModel: ObservableObject {
 
         AudioEngine.requestMicrophonePermission { [weak self] granted in
             guard let self else { return }
+            self.micPermissionDenied = !granted
             if !granted {
-                self.message = "⚠ マイクの許可がないので声が届きません。設定 > プライバシーとセキュリティ > マイク でKotori Callを許可してね"
+                self.message = "⚠ マイクの許可がないので声が届きません。下のボタンから設定を開いて許可してね"
             }
             Task {
                 // join は最大15秒ブロックするのでバックグラウンドで呼ぶ。
@@ -95,12 +103,22 @@ final class CallViewModel: ObservableObject {
         }
     }
 
+    /// 設定アプリから戻ったとき用。許可されていたら案内を消す。
+    func refreshMicPermission() {
+        let denied = AVAudioSession.sharedInstance().recordPermission == .denied
+        if micPermissionDenied && !denied {
+            message = "マイクが許可されました。もう一度「部屋に入る」を押してね"
+        }
+        micPermissionDenied = denied
+    }
+
     func leave() {
         guard isInRoom, !isLeaving else { return }
         stopAudioAndTimers()
         isInRoom = false
         isMuted = false
         remoteImage = nil
+        lastRemoteFrameAt = nil
         // 退出完了までは「退出中…」を表示し、入室ボタンを止める。
         // 先に再入室できると、遅れて終わる退出処理（Rust 側の
         // teardown）が新しい通話を切ってしまうため。
@@ -133,11 +151,35 @@ final class CallViewModel: ObservableObject {
         let server = String(text[serverRange])
         let rest = text.replacingOccurrences(of: server, with: " ")
         let words = rest.components(separatedBy: CharacterSet.alphanumerics.inverted)
-        guard let code = words.filter({ word in
-            (4...32).contains(word.count)
-                && word.contains(where: { $0.isNumber })
-                && word.contains(where: { $0.isUppercase })
-        }).max(by: { $0.count < $1.count }) else {
+        // コードの探し方（優先順）:
+        // 1. 「ルームコード: XXXX」のラベル付き（招待文の正式形式。
+        //    数字なしコードでも確実に読める）
+        // 2. 20文字の英数字トークン（ログイン不要モードのコード。
+        //    数字を含まない場合があるので数字必須にしない）
+        // 3. 旧形式: 数字＋大文字を含む4〜32文字（最長を採用）
+        var code: String?
+        if let regex = try? NSRegularExpression(
+            pattern: "ルームコード\\s*[:：]?\\s*([A-Za-z0-9]{4,32})"),
+            let match = regex.firstMatch(
+                in: rest, range: NSRange(rest.startIndex..., in: rest)),
+            let codeRange = Range(match.range(at: 1), in: rest)
+        {
+            code = String(rest[codeRange])
+        }
+        if code == nil {
+            code = words.first(where: { word in
+                word.count == 20
+                    && word.allSatisfy({ $0.isUppercase || $0.isNumber })
+            })
+        }
+        if code == nil {
+            code = words.filter({ word in
+                (4...32).contains(word.count)
+                    && word.contains(where: { $0.isNumber })
+                    && word.contains(where: { $0.isUppercase })
+            }).max(by: { $0.count < $1.count })
+        }
+        guard let code else {
             message = "招待文からサーバーとコードを読み取れませんでした"
             return
         }
@@ -163,6 +205,14 @@ final class CallViewModel: ObservableObject {
         audio.onMicrophonePCM = { pcm in
             NativeBridge.sendAudioPCM(pcm)
         }
+        audio.onRecoveryFailed = { [weak self] error in
+            Task { @MainActor in
+                self?.message =
+                    "音声を再開できませんでした: \(error.localizedDescription)"
+            }
+        }
+        remoteImage = nil
+        lastRemoteFrameAt = nil
         do {
             try audio.start()
         } catch {
@@ -196,11 +246,23 @@ final class CallViewModel: ObservableObject {
             isInRoom = false
             isMuted = false
             remoteImage = nil
+            lastRemoteFrameAt = nil
         }
     }
 
     private func refreshVideo() {
-        guard let frame = NativeBridge.pollVideoFrame() else { return }
+        guard let frame = NativeBridge.pollVideoFrame() else {
+            // 相手が共有を止めた/退出するとフレームが来なくなる。
+            // 古い画面を残さないよう、一定時間で消す。
+            if remoteImage != nil, let last = lastRemoteFrameAt,
+                Date().timeIntervalSince(last) > Self.remoteImageTimeout
+            {
+                remoteImage = nil
+                lastRemoteFrameAt = nil
+            }
+            return
+        }
+        lastRemoteFrameAt = Date()
         let data = Data(frame.rgba)
         guard let provider = CGDataProvider(data: data as CFData),
             let image = CGImage(
