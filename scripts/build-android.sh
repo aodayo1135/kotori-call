@@ -61,6 +61,54 @@ if [ ! -s "$SO_PATH" ]; then
 fi
 ls -lh "$SO_PATH"
 
+# WebRTC/OpenH264 等の C++ コードが libc++_shared.so に動的リンクされる。
+# これは Android システムに無いので apk へ同梱しないと実機で
+# dlopen failed: library "libc++_shared.so" not found になる（実機バグ）。
+# 静的リンク化は依存クレート側のビルド設定に踏み込むため、同梱で確実に直す。
+JNILIBS_DIR="android/app/src/main/jniLibs/arm64-v8a"
+LIBCXX_SRC="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*sysroot/usr/lib/aarch64-linux-android/libc++_shared.so' | head -n 1)"
+if [ -z "$LIBCXX_SRC" ] || [ ! -s "$LIBCXX_SRC" ]; then
+  echo "::error::NDK 内に aarch64 用 libc++_shared.so が見つかりません"
+  find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name 'libc++_shared.so' || true
+  exit 1
+fi
+cp "$LIBCXX_SRC" "$JNILIBS_DIR/libc++_shared.so"
+ls -lh "$JNILIBS_DIR/"
+
+# 同梱 .so の NEEDED 依存を全部洗い出し、apk 同梱でも Android システム
+# ライブラリでもないものがあれば CI を落とす（依存漏れの再発防止）。
+READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name 'llvm-readelf' -type f | head -n 1)"
+if [ -z "$READELF" ]; then
+  READELF="$(command -v readelf || true)"
+fi
+if [ -z "$READELF" ]; then
+  echo "::error::readelf が見つからず NEEDED 依存を検証できません"
+  exit 1
+fi
+# Android 9 (API 28) のシステム側で解決できる公開ライブラリ
+SYSTEM_LIBS=" libc.so libm.so libdl.so liblog.so libandroid.so libz.so \
+libEGL.so libGLESv1_CM.so libGLESv2.so libGLESv3.so libOpenSLES.so \
+libmediandk.so libaaudio.so libvulkan.so libjnigraphics.so libstdc++.so \
+libcamera2ndk.so libneuralnetworks.so ld-android.so "
+MISSING=0
+for so in "$JNILIBS_DIR"/*.so; do
+  echo "== $so NEEDED:"
+  for need in $("$READELF" -d "$so" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p'); do
+    if [ -f "$JNILIBS_DIR/$need" ]; then
+      echo "  $need (同梱)"
+    elif [[ "$SYSTEM_LIBS" == *" $need "* ]]; then
+      echo "  $need (Androidシステム)"
+    else
+      echo "::error::$so が必要とする $need が同梱されておらず、Androidシステムにもありません"
+      MISSING=1
+    fi
+  done
+done
+if [ "$MISSING" -ne 0 ]; then
+  exit 1
+fi
+echo "OK: all NEEDED libraries are bundled or system libraries"
+
 run_logged gradle -p android assembleDebug --stacktrace
 APK="android/app/build/outputs/apk/debug/app-debug.apk"
 ls -lh "$APK"
@@ -71,4 +119,11 @@ if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/libkotori_android.so"; then
   exit 1
 fi
 echo "OK: apk contains lib/arm64-v8a/libkotori_android.so"
+# libc++_shared.so も apk 内にあるか最終検証（実機 dlopen バグの再発防止）
+if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/libc++_shared.so"; then
+  echo "::error::apk 内に lib/arm64-v8a/libc++_shared.so がありません"
+  unzip -l "$APK" | grep -i "lib/" || true
+  exit 1
+fi
+echo "OK: apk contains lib/arm64-v8a/libc++_shared.so"
 unzip -l "$APK" | grep "lib/arm64-v8a/"

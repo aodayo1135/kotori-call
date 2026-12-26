@@ -7,6 +7,9 @@ package app.kotoricall
  */
 object NativeBridge {
     init {
+        // kotori_android は libc++_shared.so に依存する（apk 同梱）。
+        // 先に読み込んでおくと古い Android のリンカでも確実に解決できる。
+        System.loadLibrary("c++_shared")
         System.loadLibrary("kotori_android")
     }
 
