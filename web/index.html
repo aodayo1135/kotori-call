@@ -44,7 +44,7 @@
   <section class="card" id="lobby">
     <p>ここは、あなたの巣。友達と軽く話そう。ログインもインストールもいらないよ。</p>
     <label for="name">表示名</label>
-    <input id="name" maxlength="32" value="テスト" placeholder="テスト" autocomplete="nickname">
+    <input id="name" maxlength="32" placeholder="テスト" autocomplete="nickname">
     <div class="row"><button class="primary" id="create">🐦 部屋を作る</button></div>
     <label for="invite">招待文をもらった人はここに貼ってね</label>
     <textarea id="invite" rows="3" placeholder="Kotori Callで話そう🐦 サーバー: mqtts://… ルームコード: …"></textarea>
@@ -535,8 +535,8 @@ async function connect(){
 }
 
 async function enter(server,code){
-  const name=$("name").value.trim();
-  if(!name||[...name].length>32){notice("表示名を1〜32文字で入れてね");$("name").focus();return;}
+  const name=$("name").value.trim()||"テスト";
+  if([...name].length>32){notice("表示名を1〜32文字で入れてね");$("name").focus();return;}
   notice("");
   state.server=server; state.code=code; state.name=name;
   state.leaving=false; state.reconnectAttempt=0;
