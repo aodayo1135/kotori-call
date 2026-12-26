@@ -7,6 +7,7 @@
 //! UI 側は [`CallHandle`] へ PCM / BGRA フレームを渡し、
 //! [`CallEvent`] で相手の音声・画面・参加者変化を受け取るだけ。
 
+pub mod ice;
 pub mod media;
 pub mod mqtt_signaling;
 
@@ -35,17 +36,18 @@ use webrtc::track::track_local::TrackLocal;
 
 pub use kotori_core::ScreenShareProfile as ShareProfile;
 
-/// 接続設定。ICE サーバーは STUN が既定（NAT 越えできない環境では TURN を足す）。
+/// 接続設定。ICE サーバー既定は STUN + TURN 中継（直接つながらない
+/// NAT 同士でも通話できるよう、TURN を最後の手段として含める）。
 #[derive(Debug, Clone)]
 pub struct CallConfig {
-    pub ice_servers: Vec<String>,
+    pub ice_servers: Vec<ice::IceServer>,
     pub tier: DeviceTier,
 }
 
 impl Default for CallConfig {
     fn default() -> Self {
         Self {
-            ice_servers: vec!["stun:stun.l.google.com:19302".to_string()],
+            ice_servers: ice::default_ice_servers(),
             tier: DeviceTier::Modest,
         }
     }
@@ -178,6 +180,17 @@ struct PeerConn {
     remote_set: bool,
     pending_ice: Vec<RTCIceCandidateInit>,
     write_error_reported: bool,
+    /// こちらが offer 側か（ICE restart は offer 側だけが行う）。
+    is_offerer: bool,
+    restart_attempts: u32,
+    last_restart_at: Option<Instant>,
+}
+
+/// PeerConnection のコールバックからメインループへの通知口。
+#[derive(Clone)]
+struct PeerNotify {
+    ice_failed: mpsc::UnboundedSender<PeerId>,
+    connected: mpsc::UnboundedSender<PeerId>,
 }
 
 type WsStream =
@@ -264,6 +277,12 @@ async fn run_actor(
         }
         let mut peers: HashMap<PeerId, PeerConn> = HashMap::new();
         let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<(PeerId, SignalPayload)>();
+        let (failed_tx, mut failed_rx) = mpsc::unbounded_channel::<PeerId>();
+        let (connected_tx, mut connected_rx) = mpsc::unbounded_channel::<PeerId>();
+        let notify = PeerNotify {
+            ice_failed: failed_tx,
+            connected: connected_tx,
+        };
         let mut join_rejected = false;
         let mut leave_requested = false;
 
@@ -303,7 +322,7 @@ async fn run_actor(
                     }
                     for action in session.handle(msg) {
                         handle_action(
-                            action, &api, &config, &mut peers, &ice_tx, &events, &out_tx,
+                            action, &api, &config, &mut peers, &ice_tx, &notify, &events, &out_tx,
                         ).await;
                     }
                     if join_rejected { break; }
@@ -311,6 +330,57 @@ async fn run_actor(
                 Some((to, payload)) = ice_rx.recv() => {
                     let msg = ClientMessage::Signal { to, payload };
                     let _ = out_tx.send(msg);
+                }
+                Some(peer_id) = connected_rx.recv() => {
+                    if let Some(peer) = peers.get_mut(&peer_id) {
+                        peer.restart_attempts = 0;
+                        peer.write_error_reported = false;
+                    }
+                }
+                Some(peer_id) = failed_rx.recv() => {
+                    // ICE が失敗したら offer 側が ICE restart で張り直す
+                    // （最大3回、5秒間隔）。answer 側は相手の再 offer を待つ。
+                    let should_restart = peers.get(&peer_id).is_some_and(|peer| {
+                        peer.is_offerer
+                            && peer.restart_attempts < 3
+                            && peer
+                                .last_restart_at
+                                .map_or(true, |at| at.elapsed() >= Duration::from_secs(5))
+                    });
+                    if should_restart {
+                        let peer = peers.get_mut(&peer_id).unwrap();
+                        peer.restart_attempts += 1;
+                        peer.last_restart_at = Some(Instant::now());
+                        let attempt = peer.restart_attempts;
+                        let _ = events.send(CallEvent::Error(format!(
+                            "接続を張り直しています…（{attempt}/3）"
+                        )));
+                        let options = webrtc::peer_connection::offer_answer_options::RTCOfferOptions {
+                            ice_restart: true,
+                            ..Default::default()
+                        };
+                        match peer.pc.create_offer(Some(options)).await {
+                            Ok(offer) => {
+                                let sdp = offer.sdp.clone();
+                                if peer.pc.set_local_description(offer).await.is_ok() {
+                                    send_signal(&out_tx, &peer_id, SignalPayload::Offer { sdp })
+                                        .await;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = events
+                                    .send(CallEvent::Error(format!("再接続に失敗しました: {e}")));
+                            }
+                        }
+                    } else if peers
+                        .get(&peer_id)
+                        .is_some_and(|peer| peer.is_offerer && peer.restart_attempts >= 3)
+                    {
+                        let _ = events.send(CallEvent::Error(
+                            "相手と接続できませんでした。回線を変えるか、入り直してみてね"
+                                .to_string(),
+                        ));
+                    }
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -505,18 +575,23 @@ async fn handle_action(
     config: &CallConfig,
     peers: &mut HashMap<PeerId, PeerConn>,
     ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
+    notify: &PeerNotify,
     events: &mpsc::UnboundedSender<CallEvent>,
     out_tx: &mpsc::UnboundedSender<ClientMessage>,
 ) {
     match action {
         SessionAction::CreateOffer { to } => {
-            if let Err(e) = start_offer(api, config, peers, ice_tx, events, out_tx, &to).await {
+            if let Err(e) =
+                start_offer(api, config, peers, ice_tx, notify, events, out_tx, &to).await
+            {
                 let _ = events.send(CallEvent::Error(e));
             }
         }
         SessionAction::DeliverSignal { from, payload } => {
-            if let Err(e) =
-                deliver_signal(api, config, peers, ice_tx, events, out_tx, &from, payload).await
+            if let Err(e) = deliver_signal(
+                api, config, peers, ice_tx, notify, events, out_tx, &from, payload,
+            )
+            .await
             {
                 let _ = events.send(CallEvent::Error(e));
             }
@@ -544,14 +619,20 @@ async fn create_peer(
     config: &CallConfig,
     peer_id: &PeerId,
     ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
+    notify: &PeerNotify,
     events: &mpsc::UnboundedSender<CallEvent>,
 ) -> Result<PeerConn, String> {
     let pc = Arc::new(
         api.new_peer_connection(RTCConfiguration {
-            ice_servers: vec![RTCIceServer {
-                urls: config.ice_servers.clone(),
-                ..Default::default()
-            }],
+            ice_servers: config
+                .ice_servers
+                .iter()
+                .map(|server| RTCIceServer {
+                    urls: server.urls.clone(),
+                    username: server.username.clone(),
+                    credential: server.credential.clone(),
+                })
+                .collect(),
             ..Default::default()
         })
         .await
@@ -596,6 +677,9 @@ async fn create_peer(
         Box::pin(async move {
             if let Some(candidate) = candidate {
                 if let Ok(init) = candidate.to_json() {
+                    if std::env::var("KOTORI_DEBUG").is_ok() {
+                        eprintln!("[client] ice candidate: {}", init.candidate);
+                    }
                     let _ = ice_tx.send((
                         to,
                         SignalPayload::IceCandidate {
@@ -610,42 +694,34 @@ async fn create_peer(
     }));
 
     let events_state = events.clone();
+    let connected = notify.connected.clone();
     let id_state = peer_id.clone();
     pc.on_peer_connection_state_change(Box::new(move |state| {
         let events = events_state.clone();
+        let connected = connected.clone();
         let id = id_state.clone();
         Box::pin(async move {
             if std::env::var("KOTORI_DEBUG").is_ok() {
                 eprintln!("[client] pc state {id}: {state:?}");
             }
-            match state {
-                RTCPeerConnectionState::Connected => {
-                    let _ = events.send(CallEvent::PeerConnected(id));
-                }
-                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Disconnected => {
-                    let _ = events.send(CallEvent::Error(format!(
-                        "ピア {id} との接続が切れました ({state:?})"
-                    )));
-                }
-                _ => {}
+            if state == RTCPeerConnectionState::Connected {
+                let _ = connected.send(id.clone());
+                let _ = events.send(CallEvent::PeerConnected(id));
             }
         })
     }));
 
-    let events_ice = events.clone();
+    let ice_failed = notify.ice_failed.clone();
     let id_ice = peer_id.clone();
     pc.on_ice_connection_state_change(Box::new(move |state| {
-        let events = events_ice.clone();
+        let ice_failed = ice_failed.clone();
         let id = id_ice.clone();
         Box::pin(async move {
             use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
-            if matches!(
-                state,
-                RTCIceConnectionState::Failed | RTCIceConnectionState::Disconnected
-            ) {
-                let _ = events.send(CallEvent::Error(format!(
-                    "ピア {id} とのICE接続が切れました ({state:?})"
-                )));
+            // Disconnected は一時的なことがあるので様子見。
+            // Failed のときだけメインループへ知らせて ICE restart する。
+            if state == RTCIceConnectionState::Failed {
+                let _ = ice_failed.send(id.clone());
             }
         })
     }));
@@ -710,6 +786,9 @@ async fn create_peer(
         remote_set: false,
         pending_ice: Vec::new(),
         write_error_reported: false,
+        is_offerer: false,
+        restart_attempts: 0,
+        last_restart_at: None,
     })
 }
 
@@ -719,14 +798,16 @@ async fn start_offer(
     config: &CallConfig,
     peers: &mut HashMap<PeerId, PeerConn>,
     ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
+    notify: &PeerNotify,
     events: &mpsc::UnboundedSender<CallEvent>,
     out_tx: &mpsc::UnboundedSender<ClientMessage>,
     to: &PeerId,
 ) -> Result<(), String> {
     if !peers.contains_key(to) {
-        let peer = create_peer(api, config, to, ice_tx, events).await?;
+        let peer = create_peer(api, config, to, ice_tx, notify, events).await?;
         peers.insert(to.clone(), peer);
     }
+    peers.get_mut(to).unwrap().is_offerer = true;
     let peer = &peers[to];
     let offer = peer
         .pc
@@ -748,6 +829,7 @@ async fn deliver_signal(
     config: &CallConfig,
     peers: &mut HashMap<PeerId, PeerConn>,
     ice_tx: &mpsc::UnboundedSender<(PeerId, SignalPayload)>,
+    notify: &PeerNotify,
     events: &mpsc::UnboundedSender<CallEvent>,
     out_tx: &mpsc::UnboundedSender<ClientMessage>,
     from: &PeerId,
@@ -756,7 +838,7 @@ async fn deliver_signal(
     match payload {
         SignalPayload::Offer { sdp } => {
             if !peers.contains_key(from) {
-                let peer = create_peer(api, config, from, ice_tx, events).await?;
+                let peer = create_peer(api, config, from, ice_tx, notify, events).await?;
                 peers.insert(from.clone(), peer);
             }
             let peer = peers.get_mut(from).unwrap();

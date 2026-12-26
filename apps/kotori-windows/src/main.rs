@@ -3,6 +3,10 @@
 //! シグナリング接続・WebRTC 通話・画面共有（最大60fps）は
 //! kotori-client が担当し、ここは UI とデバイス入出力だけを持つ。
 
+// Windows では GUI サブシステムで起動し、コンソール窓を出さない。
+// cfg_attr なので Linux / macOS での開発起動には影響しない。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[allow(dead_code)] // audio feature 無効時は変換関数のみ（テスト対象）
 mod audio;
 mod screen;
@@ -48,6 +52,8 @@ const INK: egui::Color32 = egui::Color32::from_rgb(46, 42, 38);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(122, 114, 104);
 const LEAF: egui::Color32 = egui::Color32::from_rgb(95, 122, 94);
 const NEST: egui::Color32 = egui::Color32::from_rgb(166, 124, 82);
+/// 警告・エラー表示用（生成り背景でも読める赤茶）。
+const WARN: egui::Color32 = egui::Color32::from_rgb(176, 64, 48);
 
 /// 日本語フォント候補（優先順）。Windows 11 標準の游ゴシック→メイリオ→
 /// MS ゴシックを最優先にし、Linux/macOS 開発環境向け候補を後ろに置く。
@@ -101,15 +107,14 @@ fn font_dirs() -> Vec<std::path::PathBuf> {
 /// フォント探索で潜る深さの上限（シンボリックリンクの循環でも止まる）。
 const FONT_SEARCH_MAX_DEPTH: usize = 6;
 
-/// ディレクトリ配下を再帰探索し、候補のうち優先順位が最も高いファイルを返す。
+/// ディレクトリ配下を再帰探索し、候補に一致したファイルを全部集める。
 /// Linux の /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc のように
-/// サブディレクトリに置かれたフォントも見つける。同じ候補が複数あれば
-/// パスの辞書順で先のもの（決定的に選ぶ）。
-fn find_font_in_tree(
+/// サブディレクトリに置かれたフォントも見つける。
+fn collect_fonts_in_tree(
     root: &std::path::Path,
     file_names: &[&str],
-) -> Option<(usize, std::path::PathBuf)> {
-    let mut best: Option<(usize, std::path::PathBuf)> = None;
+    found: &mut Vec<(usize, std::path::PathBuf)>,
+) {
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -130,67 +135,102 @@ fn find_font_in_tree(
                 continue;
             };
             if let Some(priority) = file_names.iter().position(|candidate| *candidate == name) {
-                let better = match &best {
-                    None => true,
-                    Some((best_priority, best_path)) => {
-                        priority < *best_priority
-                            || (priority == *best_priority && path < *best_path)
-                    }
-                };
-                if better {
-                    best = Some((priority, path));
-                }
+                found.push((priority, path));
             }
         }
     }
-    best
 }
 
-/// 全ディレクトリを再帰探索し、候補の優先順位が最も高いフォントを返す。
+/// 全ディレクトリを再帰探索し、見つかった候補を優先順位順に全部返す。
 /// Windows候補（游ゴシック等）がどこかにあれば Linux候補より優先する。
-fn find_font(dirs: &[std::path::PathBuf], file_names: &[&str]) -> Option<std::path::PathBuf> {
-    dirs.iter()
-        .filter_map(|dir| find_font_in_tree(dir, file_names))
-        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+/// 同じ候補が複数あればパスの辞書順（決定的に選ぶ）。
+/// 先頭が読めない／壊れている場合に次の候補へ進めるよう、1件に絞らない。
+fn find_font_candidates(
+    dirs: &[std::path::PathBuf],
+    file_names: &[&str],
+) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for dir in dirs {
+        collect_fonts_in_tree(dir, file_names, &mut found);
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen = HashSet::new();
+    found
+        .into_iter()
         .map(|(_, path)| path)
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+/// 候補のうち優先順位が最も高いフォントを返す（テスト・単純な用途向け）。
+#[cfg(test)]
+fn find_font(dirs: &[std::path::PathBuf], file_names: &[&str]) -> Option<std::path::PathBuf> {
+    find_font_candidates(dirs, file_names).into_iter().next()
+}
+
+/// フォントファイルらしい先頭バイトか（TTC / OpenType / TrueType）。
+/// 空ファイルや壊れたファイルを egui に渡すと描画時に落ちる恐れがあるため、
+/// 登録前にここで弾いて次の候補へ進む。
+fn is_font_bytes(bytes: &[u8]) -> bool {
+    let Some(magic) = bytes.get(..4) else {
+        return false;
+    };
+    magic == b"ttcf" || magic == b"OTTO" || magic == b"true" || magic == [0, 1, 0, 0]
+}
+
+/// 候補を優先順に試し、最初に読めたフォントの中身を返す。
+/// 読めない／壊れている候補は飛ばして次を試す（全滅したら None）。
+fn load_first_font(candidates: &[std::path::PathBuf]) -> Option<Vec<u8>> {
+    candidates.iter().find_map(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        is_font_bytes(&bytes).then_some(bytes)
+    })
 }
 
 /// OSの日本語フォントを egui に登録する。egui既定フォントには日本語グリフが
 /// 無く、そのままだと全部□（豆腐）になるため必須。
-/// 見つからなければ既定のまま（起動は止めない）。
-fn install_japanese_fonts(ctx: &egui::Context) {
+/// 候補は優先順に全部試し、読めない／壊れているものは飛ばして次へ進む。
+/// 日本語フォントが全滅したら、UIに出す警告文を返す（起動は止めない）。
+/// 警告文に英語も併記するのは、日本語が豆腐でも理由が読めるようにするため。
+fn install_japanese_fonts(ctx: &egui::Context) -> Option<String> {
     let dirs = font_dirs();
     let mut fonts = egui::FontDefinitions::default();
     let mut loaded = false;
-    if let Some(path) = find_font(&dirs, JAPANESE_FONT_FILES) {
-        if let Ok(bytes) = std::fs::read(&path) {
-            fonts.font_data.insert(
-                "kotori-japanese".to_owned(),
-                egui::FontData::from_owned(bytes),
-            );
-            // 日本語を最優先に（英数字も游ゴシックで統一され見た目が揃う）
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                family.insert(0, "kotori-japanese".to_owned());
-            }
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                family.push("kotori-japanese".to_owned());
-            }
-            loaded = true;
+    let japanese = load_first_font(&find_font_candidates(&dirs, JAPANESE_FONT_FILES));
+    let japanese_loaded = japanese.is_some();
+    if let Some(bytes) = japanese {
+        fonts.font_data.insert(
+            "kotori-japanese".to_owned(),
+            egui::FontData::from_owned(bytes),
+        );
+        // 日本語を最優先に（英数字も游ゴシックで統一され見た目が揃う）
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, "kotori-japanese".to_owned());
         }
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            family.push("kotori-japanese".to_owned());
+        }
+        loaded = true;
     }
-    if let Some(path) = find_font(&dirs, EMOJI_FONT_FILES) {
-        if let Ok(bytes) = std::fs::read(&path) {
-            fonts
-                .font_data
-                .insert("kotori-emoji".to_owned(), egui::FontData::from_owned(bytes));
-            for family in fonts.families.values_mut() {
-                family.push("kotori-emoji".to_owned());
-            }
-            loaded = true;
+    if let Some(bytes) = load_first_font(&find_font_candidates(&dirs, EMOJI_FONT_FILES)) {
+        fonts
+            .font_data
+            .insert("kotori-emoji".to_owned(), egui::FontData::from_owned(bytes));
+        for family in fonts.families.values_mut() {
+            family.push("kotori-emoji".to_owned());
         }
+        loaded = true;
     }
     if loaded {
         ctx.set_fonts(fonts);
+    }
+    if japanese_loaded {
+        None
+    } else {
+        Some(
+            "⚠ Japanese font could not be loaded. 日本語フォントを読み込めませんでした。             文字が□で表示される場合は、游ゴシックやメイリオが入っているか確認してね"
+                .into(),
+        )
     }
 }
 
@@ -286,9 +326,13 @@ fn main() -> eframe::Result<()> {
         "Kotori Call",
         options,
         Box::new(|cc| {
-            install_japanese_fonts(&cc.egui_ctx);
+            let font_warning = install_japanese_fonts(&cc.egui_ctx);
             apply_kotori_theme(&cc.egui_ctx);
-            Ok(Box::new(KotoriApp::default()))
+            let app = KotoriApp {
+                font_warning,
+                ..Default::default()
+            };
+            Ok(Box::new(app))
         }),
     )
 }
@@ -491,6 +535,12 @@ struct KotoriApp {
     screen_capture: Option<screen::ScreenCapture>,
     remote_texture: Option<egui::TextureHandle>,
     remote_frame: Option<(u32, u32, Vec<u8>)>,
+    /// 相手の画面フレームを最後に受け取った時刻（受信中は再描画を速くする）。
+    last_remote_frame_at: Option<std::time::Instant>,
+    /// 日本語フォントが全滅した時の警告（画面上部に出す）。
+    font_warning: Option<String>,
+    /// 表示名が空のまま作成／入室しようとした時のエラー（入力欄のすぐ下に出す）。
+    name_error: Option<String>,
 }
 
 impl Default for KotoriApp {
@@ -550,6 +600,9 @@ impl Default for KotoriApp {
             screen_capture: None,
             remote_texture: None,
             remote_frame: None,
+            last_remote_frame_at: None,
+            font_warning: None,
+            name_error: None,
         }
     }
 }
@@ -655,6 +708,28 @@ fn mic_guidance(error: &str) -> String {
     format!(
         "⚠ マイクが使えません: {error}\n直し方: Windowsの設定 > プライバシーとセキュリティ > マイク で「マイクへのアクセス」と「デスクトップアプリがマイクにアクセスできるようにする」をオンにして、このアプリを再起動してね"
     )
+}
+
+/// 表示名を検証する。前後の空白を除いて空なら None
+/// （空白だけの名前で入室して、友達側で誰か分からなくなるのを防ぐ）。
+fn validate_display_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// 次の再描画までの間隔。相手の画面を受信中は約60fpsで描き直さないと
+/// 共有映像がカクつく（100ms間隔だと実質10fpsに落ちる）ため短くする。
+/// それ以外はイベント待ちなので軽く100ms。
+fn repaint_delay(remote_frame_active: bool) -> std::time::Duration {
+    if remote_frame_active {
+        std::time::Duration::from_millis(16)
+    } else {
+        std::time::Duration::from_millis(100)
+    }
 }
 
 /// PCMの音量レベル 0.0〜1.0（メーター表示用）。
@@ -1088,6 +1163,7 @@ impl KotoriApp {
                 }
                 UiEvent::RemoteVideo(w, h, rgba) => {
                     self.remote_frame = Some((w, h, rgba));
+                    self.last_remote_frame_at = Some(std::time::Instant::now());
                 }
                 UiEvent::Status(s) => self.status = s,
                 UiEvent::InviteUrl(url, kind) => {
@@ -1114,6 +1190,7 @@ impl KotoriApp {
                     // 退出後に前の相手の画面を残さない
                     self.remote_frame = None;
                     self.remote_texture = None;
+                    self.last_remote_frame_at = None;
                     self.status = reason.unwrap_or_else(|| "切断しました".into());
                 }
             }
@@ -1130,6 +1207,23 @@ impl KotoriApp {
                         egui::TextureOptions::LINEAR,
                     ));
                 }
+            }
+        }
+    }
+
+    /// 作成／入室の前に表示名を検証する。空なら入力欄のすぐ下に出る
+    /// エラーをセットして None を返す。呼び側はこれが Some の時だけ
+    /// ルームコード生成などの招待情報の上書きへ進むこと
+    /// （失敗した時に貼ってあった招待情報まで消さないため）。
+    fn validated_display_name(&mut self) -> Option<String> {
+        match validate_display_name(&self.display_name) {
+            Some(name) => {
+                self.name_error = None;
+                Some(name)
+            }
+            None => {
+                self.name_error = Some("⚠ 表示名を入れてね（友達に表示される名前だよ）".into());
+                None
             }
         }
     }
@@ -1360,31 +1454,64 @@ impl eframe::App for KotoriApp {
                     .color(NEST)
                     .small(),
             );
+            if let Some(font_warning) = &self.font_warning {
+                ui.label(egui::RichText::new(font_warning).color(WARN).small());
+            }
             ui.separator();
 
-            ui.label("招待文を貼る（サーバーとコードを自動で入れる）");
-            ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.invite_paste);
-                if ui.button("招待を読み取る").clicked() {
-                    match Invite::parse(&self.invite_paste) {
-                        Some(invite) => {
-                            self.server_url = invite.server_url;
-                            self.room_code = invite.room_code.as_str().to_string();
-                            self.invite_paste.clear();
-                            self.status = "招待を読み取りました。「部屋に入る」を押してね".into();
-                        }
-                        None => {
-                            self.status = "招待文からサーバーとコードを読み取れませんでした".into();
+            // 入室中／接続中は入力欄と招待貼り付けを無効化する。
+            // 途中で書き換えても今の通話には反映されず、表示と実態が
+            // ずれて混乱するため（変える時は一度退出してもらう）。
+            let inputs_enabled = !self.joined && !self.connecting;
+            ui.add_enabled_ui(inputs_enabled, |ui| {
+                ui.label("招待文を貼る（サーバーとコードを自動で入れる）");
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.invite_paste);
+                    if ui.button("招待を読み取る").clicked() {
+                        match Invite::parse(&self.invite_paste) {
+                            Some(invite) => {
+                                self.server_url = invite.server_url;
+                                self.room_code = invite.room_code.as_str().to_string();
+                                self.invite_paste.clear();
+                                self.status =
+                                    "招待を読み取りました。「部屋に入る」を押してね".into();
+                            }
+                            None => {
+                                self.status =
+                                    "招待文からサーバーとコードを読み取れませんでした".into();
+                            }
                         }
                     }
-                }
+                });
+                ui.label("シグナリングサーバー");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.server_url)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label("ルームコード（友達と共有）");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.room_code)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label("表示名");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.display_name)
+                        .id(egui::Id::new("kotori-display-name"))
+                        .hint_text("例: あお（友達に表示される名前）")
+                        .desired_width(f32::INFINITY),
+                );
             });
-            ui.label("シグナリングサーバー");
-            ui.add(egui::TextEdit::singleline(&mut self.server_url).desired_width(f32::INFINITY));
-            ui.label("ルームコード（友達と共有）");
-            ui.add(egui::TextEdit::singleline(&mut self.room_code).desired_width(f32::INFINITY));
-            ui.label("表示名");
-            ui.add(egui::TextEdit::singleline(&mut self.display_name).desired_width(f32::INFINITY));
+            if !inputs_enabled {
+                ui.small("入室中／接続中は変更できないよ。変える時は一度退出してね");
+            }
+            // 名前が入ったらエラーは消す。エラー自体はボタンのすぐ上で
+            // 必ず目に入る位置に出す（画面下のステータスだと見落とすため）。
+            if validate_display_name(&self.display_name).is_some() {
+                self.name_error = None;
+            }
+            if let Some(name_error) = &self.name_error {
+                ui.label(egui::RichText::new(name_error).color(WARN).strong());
+            }
 
             ui.horizontal(|ui| {
                 if ui
@@ -1394,22 +1521,28 @@ impl eframe::App for KotoriApp {
                     )
                     .clicked()
                 {
-                    // ログイン不要モード: 秘密コードを生成し公開ブローカー経由で入室。
-                    // 友達は招待文を貼るだけ（アカウントもポート開放も不要）。
-                    self.room_code = RoomCode::generate_secret().as_str().to_string();
-                    self.server_url = PUBLIC_SIGNALING_URL.into();
-                    self.hosting = true;
-                    self.invite_url = Some(PUBLIC_SIGNALING_URL.into());
-                    self.invite_kind = Some(InviteKind::Public);
-                    self.mic_gate.close();
-                    self.screen_gate.close();
-                    self.connecting = true;
-                    self.status = "ログイン不要モードで部屋を作っています…".into();
-                    let _ = self.cmd_tx.send(UiCommand::Join {
-                        server_url: self.server_url.clone(),
-                        room_code: self.room_code.clone(),
-                        display_name: self.display_name.clone(),
-                    });
+                    // 表示名の検証が先。空ならここで止め、貼ってあった
+                    // 招待情報（サーバー／コード）を上書きしない。
+                    if let Some(display_name) = self.validated_display_name() {
+                        // ログイン不要モード: 秘密コードを生成し公開ブローカー経由で入室。
+                        // 友達は招待文を貼るだけ（アカウントもポート開放も不要）。
+                        self.room_code = RoomCode::generate_secret().as_str().to_string();
+                        self.server_url = PUBLIC_SIGNALING_URL.into();
+                        self.hosting = true;
+                        self.invite_url = Some(PUBLIC_SIGNALING_URL.into());
+                        self.invite_kind = Some(InviteKind::Public);
+                        self.mic_gate.close();
+                        self.screen_gate.close();
+                        self.connecting = true;
+                        self.status = "ログイン不要モードで部屋を作っています…".into();
+                        let _ = self.cmd_tx.send(UiCommand::Join {
+                            server_url: self.server_url.clone(),
+                            room_code: self.room_code.clone(),
+                            display_name,
+                        });
+                    } else {
+                        ui.memory_mut(|m| m.request_focus(egui::Id::new("kotori-display-name")));
+                    }
                 }
                 if ui
                     .add_enabled(
@@ -1418,15 +1551,19 @@ impl eframe::App for KotoriApp {
                     )
                     .clicked()
                 {
-                    self.status = "接続中…".into();
-                    self.mic_gate.close();
-                    self.screen_gate.close();
-                    self.connecting = true;
-                    let _ = self.cmd_tx.send(UiCommand::Join {
-                        server_url: self.server_url.clone(),
-                        room_code: self.room_code.clone(),
-                        display_name: self.display_name.clone(),
-                    });
+                    if let Some(display_name) = self.validated_display_name() {
+                        self.status = "接続中…".into();
+                        self.mic_gate.close();
+                        self.screen_gate.close();
+                        self.connecting = true;
+                        let _ = self.cmd_tx.send(UiCommand::Join {
+                            server_url: self.server_url.clone(),
+                            room_code: self.room_code.clone(),
+                            display_name,
+                        });
+                    } else {
+                        ui.memory_mut(|m| m.request_focus(egui::Id::new("kotori-display-name")));
+                    }
                 }
                 // 接続中も押せる（入室キャンセル）。通話スレッドは入室を
                 // 別タスクで回しているので、接続待ちでも即受け付ける。
@@ -1485,7 +1622,7 @@ impl eframe::App for KotoriApp {
                     match (self.invite_kind, self.tailscale_ip) {
                         (Some(InviteKind::Public), _) => {
                             ui.small(
-                                "友達は招待文を貼って「部屋に入る」だけ。ログインもポート開放も不要です。接続情報だけ公開ブローカーを経由し、音声・画面は直接届きます。招待文は友達以外に渡さないでね。回線（NAT）によっては音声がつながらない場合もあります（TURN未対応）。",
+                                "友達は招待文を貼って「部屋に入る」だけ。ログインもポート開放も不要です。接続情報は公開ブローカーを経由し、音声・画面は直接、つながりにくい回線ではTURN中継で届きます。招待文は友達以外に渡さないでね。",
                             );
                         }
                         (Some(InviteKind::Tailscale), _) => {
@@ -1506,7 +1643,7 @@ impl eframe::App for KotoriApp {
                         }
                     }
                     ui.small(
-                        "初回はWindowsファイアウォールでこのアプリの許可が必要です。NATによっては音声がつながらない場合もあります（TURN未対応）。",
+                        "LAN／Tailscaleで作った場合は、初回にWindowsファイアウォールでこのアプリの許可が必要なことがあります。直接つながらない回線ではTURN中継が使われるので、ポート開放は不要です。",
                     );
                 }
             }
@@ -1680,16 +1817,22 @@ impl eframe::App for KotoriApp {
                         )
                         .clicked()
                     {
-                        self.room_code = RoomCode::generate().as_str().to_string();
-                        self.hosting = true;
-                        self.mic_gate.close();
-                        self.screen_gate.close();
-                        self.connecting = true;
-                        self.status = "LANで部屋を作っています…".into();
-                        let _ = self.cmd_tx.send(UiCommand::CreateRoom {
-                            room_code: self.room_code.clone(),
-                            display_name: self.display_name.clone(),
-                        });
+                        if let Some(display_name) = self.validated_display_name() {
+                            self.room_code = RoomCode::generate().as_str().to_string();
+                            self.hosting = true;
+                            self.mic_gate.close();
+                            self.screen_gate.close();
+                            self.connecting = true;
+                            self.status = "LANで部屋を作っています…".into();
+                            let _ = self.cmd_tx.send(UiCommand::CreateRoom {
+                                room_code: self.room_code.clone(),
+                                display_name,
+                            });
+                        } else {
+                            ui.memory_mut(|m| {
+                                m.request_focus(egui::Id::new("kotori-display-name"))
+                            });
+                        }
                     }
                     ui.small(
                         "Tailscale: 全員がログインして同じtailnetに入る場合だけ使える予備方式。友達がログインできないなら使わないでね。",
@@ -1724,8 +1867,14 @@ impl eframe::App for KotoriApp {
             ui.label(&self.status);
                 });
         });
-        // イベントを拾うため定期的に再描画（軽く）
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // イベントを拾うため定期的に再描画（軽く）。
+        // 相手の画面を受信中だけ約60fps間隔にして、共有映像を滑らかに出す。
+        let remote_frame_active = self.remote_texture.is_some()
+            && self
+                .last_remote_frame_at
+                .map(|at| at.elapsed() < std::time::Duration::from_secs(2))
+                .unwrap_or(false);
+        ctx.request_repaint_after(repaint_delay(remote_frame_active));
     }
 }
 
@@ -1812,6 +1961,68 @@ mod tests {
         let root = font_tree("empty", &[]);
         assert!(find_font(std::slice::from_ref(&root), JAPANESE_FONT_FILES).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn font_candidates_are_in_priority_order() {
+        let root = font_tree(
+            "order",
+            &["msgothic.ttc", "meiryo.ttc", "YuGothR.ttc", "YuGothM.ttc"],
+        );
+        let candidates = find_font_candidates(std::slice::from_ref(&root), JAPANESE_FONT_FILES);
+        let names: Vec<String> = candidates
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["YuGothM.ttc", "YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_first_font_skips_corrupt_and_missing_candidates() {
+        let root = font_tree("corrupt", &["YuGothM.ttc", "meiryo.ttc"]);
+        // 先頭候補は壊れている（フォントのマジックバイトでない）
+        std::fs::write(root.join("YuGothM.ttc"), b"not a font").unwrap();
+        let mut valid = b"ttcf".to_vec();
+        valid.extend_from_slice(&[0u8; 64]);
+        std::fs::write(root.join("meiryo.ttc"), &valid).unwrap();
+        let candidates = vec![
+            root.join("does-not-exist.ttc"),
+            root.join("YuGothM.ttc"),
+            root.join("meiryo.ttc"),
+        ];
+        assert_eq!(load_first_font(&candidates), Some(valid));
+        // 全滅したら None（呼び側がUI警告を出す）
+        assert_eq!(load_first_font(&candidates[..2]), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_font_bytes_accepts_known_magics_only() {
+        assert!(is_font_bytes(b"ttcf...."));
+        assert!(is_font_bytes(b"OTTO...."));
+        assert!(is_font_bytes(b"true...."));
+        assert!(is_font_bytes(&[0, 1, 0, 0, 9, 9]));
+        assert!(!is_font_bytes(b""));
+        assert!(!is_font_bytes(b"ttc"));
+        assert!(!is_font_bytes(b"not a font"));
+    }
+
+    #[test]
+    fn validate_display_name_trims_and_rejects_blank() {
+        assert_eq!(validate_display_name(""), None);
+        assert_eq!(validate_display_name("   "), None);
+        assert_eq!(validate_display_name("　"), None);
+        assert_eq!(validate_display_name(" あお "), Some("あお".to_string()));
+    }
+
+    #[test]
+    fn repaint_delay_is_fast_only_while_remote_video_arrives() {
+        assert_eq!(repaint_delay(true), std::time::Duration::from_millis(16));
+        assert_eq!(repaint_delay(false), std::time::Duration::from_millis(100));
     }
 
     #[test]

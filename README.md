@@ -36,8 +36,9 @@ WebRTC で直接届きます。注意:
   つながらない時は時間をおいて試すか、下の Tailscale / LAN 方式を使ってください
 - 部屋コードが鍵です。**招待文は友達以外に渡さない**でください
   （トピック名を知る人は接続情報を見られます）
-- NAT の相性によっては音声がつながらない場合があります（TURN 未対応。
-  無料公開 TURN は認証情報の埋め込みが規約上できないため使っていません）
+- 直接つながらない NAT 同士では、無料公開 TURN（Metered Open Relay、
+  登録不要の静的認証方式）経由で中継します。声・画面は暗号化されたまま
+  中継されますが、公開サーバーのため稼働保証はありません
 
 ### 予備方式: Tailscale / 同じWi-Fi（LAN）
 
@@ -87,8 +88,9 @@ WebRTC で直接届きます。注意:
 - 画面映像は **H.264（OpenH264、ScreenContentRealTime）**。VP8 より Windows/Android とも
   再生側ハードウェアデコード対応が広く、弱い端末でも受け側が軽いため選びました。
   送信はプロファイルのビットレート/解像度へ縮小してからエンコードします
-- ICE は既定で Google の公開 STUN を使います。NAT の種類によっては直接つながらない
-  場合があり、その場合は TURN サーバー（coturn 等）の追加が必要です（未対応）
+- ICE は既定で公開 STUN + 無料公開 TURN（Metered Open Relay、UDP/TCP/TLS
+  80/443）を使います。直接つながる相手とは P2P、つながらない場合だけ
+  TURN 中継になります。ICE が失敗したら自動で張り直し（ICE restart）を試みます
 
 ### 画面共有と60fps上限
 
@@ -164,11 +166,24 @@ cargo build --release -p kotori-windows --features audio,screen
 rustup target add aarch64-linux-android
 cargo install cargo-ndk --locked
 
+# NDK の場所を指す（例。自分の環境の NDK r26 のパスに合わせる）
+export ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/26.1.10909125"
+
 # 1) Rustコアを .so にして jniLibs へ配置
-cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs \
+#    --platform 28 は Android 9 (API 28 = MediaPad M5) 向けに必須。
+#    省略すると新しい API 向けにビルドされ、Android 9 で読み込めない。
+cargo ndk -t arm64-v8a --platform 28 -o android/app/src/main/jniLibs \
   build --release -p kotori-android
 
-# 2) APKをビルド
+# 2) libc++_shared.so を同梱する（必須）
+#    Rustコアは C++ コード経由で libc++_shared.so に動的リンクされるが、
+#    これは Android システムに無い。同梱しないと実機で
+#    dlopen failed: library "libc++_shared.so" not found になる。
+LIBCXX="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" \
+  -path '*sysroot/usr/lib/aarch64-linux-android/libc++_shared.so' | head -n 1)"
+cp "$LIBCXX" android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so
+
+# 3) APKをビルド
 gradle -p android assembleDebug
 # 生成物: android/app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -213,7 +228,7 @@ gradle -p android assembleDebug
 
 - [ ] **実機未検証**: Windows PC / MediaPad M5 / iPad 実機での通話・画面共有はまだ確認できていません
 - [ ] iOS未署名IPAは通常のiPadにそのまま入らない（AltStore等での再署名か開発者署名が必要）
-- [ ] TURN サーバー対応（STUN のみ。NAT によってはつながらない環境があります）
+- [x] TURN サーバー対応（無料公開 TURN を既定に含む。稼働保証なし）
 - [ ] エコーキャンセル、ノイズ抑制
 - [ ] 適応プロファイルの実測フィードバック（現在は手動fps上限＋初期プロファイル中心。
       CPU/実測fpsを見て自動で上下させる配線は未了）
@@ -223,7 +238,7 @@ gradle -p android assembleDebug
 
 1. **実機確認**: 60fpsしか出ないWindows PCと MediaPad M5 実機で通話・画面共有を試し、
    発熱・バッテリー・フレーム落ちを見ながらプロファイルの閾値を調整する
-2. **TURN サーバー**: 自宅回線同士では NAT の種類によって P2P が直接つながらない場合があります。その場合は coturn 等の TURN サーバーを1台用意し、ICE サーバー設定に追加する必要があります（STUN だけでは越えられない環境があります）
+2. **TURN サーバー**: 既定で無料公開 TURN（Metered Open Relay）を使います。稼働保証はないので、安定運用したい場合は coturn 等の自前 TURN や有料 TURN への差し替えを検討してください
 3. **適応制御の配線**: 実測fps/CPUを見てプロファイルを自動で上下させる
 4. **リリース署名と配布**: Android リリース署名、Windows 実行ファイルの署名（任意）
 
