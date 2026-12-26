@@ -39,7 +39,11 @@ if [ ! -f "$ICON" ]; then swift "$SCRIPT_DIR/make-icon.swift" "$ICON"; fi
 
 # 2. Xcode archive（署名なし）
 rm -rf "$ARCHIVE_PATH"
-xcodebuild archive \
+# 失敗時にエラー行だけを ::error:: で出し直す（Actions の
+# annotation で原因が読めるように。ログ全文は通常出力に残る）。
+XCODEBUILD_LOG="$BUILD_DIR/xcodebuild.log"
+mkdir -p "$BUILD_DIR"
+if ! xcodebuild archive \
   -project "$SCRIPT_DIR/KotoriCall.xcodeproj" \
   -scheme KotoriCall \
   -configuration Release \
@@ -47,7 +51,12 @@ xcodebuild archive \
   -archivePath "$ARCHIVE_PATH" \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
-  CODE_SIGN_IDENTITY=""
+  CODE_SIGN_IDENTITY="" 2>&1 | tee "$XCODEBUILD_LOG"; then
+  grep -E "error:|Undefined symbols|ld: " "$XCODEBUILD_LOG" | head -20 |
+    while IFS= read -r line; do echo "::error::$line"; done
+  echo "error: xcodebuild archive が失敗しました（上記 error 行参照）" >&2
+  exit 65
+fi
 
 APP_PATH="$ARCHIVE_PATH/Products/Applications/KotoriCall.app"
 test -d "$APP_PATH"

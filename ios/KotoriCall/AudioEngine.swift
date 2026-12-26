@@ -336,7 +336,7 @@ final class AudioEngine {
         let generation = playbackGeneration
         pendingPlaybackFrames += frames
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) {
-            [weak self] in
+            [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.playbackGeneration == generation else { return }
                 self.pendingPlaybackFrames = max(0, self.pendingPlaybackFrames - frames)
