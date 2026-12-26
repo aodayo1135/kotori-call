@@ -69,7 +69,7 @@ final class CallViewModel: ObservableObject {
         AudioEngine.requestMicrophonePermission { [weak self] granted in
             guard let self else { return }
             if !granted {
-                self.message = "マイクの許可がないので、聞くだけ参加になるよ（設定アプリで許可できる）"
+                self.message = "⚠ マイクの許可がないので声が届きません。設定 > プライバシーとセキュリティ > マイク でKotori Callを許可してね"
             }
             Task {
                 // join は最大15秒ブロックするのでバックグラウンドで呼ぶ。

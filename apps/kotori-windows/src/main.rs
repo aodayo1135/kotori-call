@@ -269,6 +269,15 @@ struct KotoriApp {
     tailscale_install_rx: Receiver<String>,
     muted: bool,
     sharing: bool,
+    /// マイク確認結果（起動時/入室時に実際に開いて確かめる）。
+    mic_status: Option<String>,
+    mic_ok: bool,
+    /// 起動直後に一度だけマイク確認を走らせるためのフラグ。
+    mic_checked_at_start: bool,
+    /// ローカルで測ったマイク音量（入室前でもメーターが動く）。
+    mic_level_rx: Option<Receiver<f32>>,
+    /// 画面共有を開始した時刻（フレームが来ない場合の警告用）。
+    share_started_at: Option<std::time::Instant>,
     fps_cap: u32,
     controller: AdaptiveController,
     status: String,
@@ -312,6 +321,11 @@ impl Default for KotoriApp {
             tailscale_install_rx,
             muted: false,
             sharing: false,
+            mic_status: None,
+            mic_ok: false,
+            mic_checked_at_start: false,
+            mic_level_rx: None,
+            share_started_at: None,
             fps_cap: 60,
             controller: AdaptiveController::new(DeviceTier::Modest),
             status: "未接続".into(),
@@ -425,6 +439,24 @@ fn spawn_tailscale_install(result_tx: Sender<String>) {
         };
         let _ = result_tx.send(message);
     });
+}
+
+/// マイクが使えない時の案内文（理由＋直し方）。黙って無視しないための表示。
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+fn mic_guidance(error: &str) -> String {
+    format!(
+        "⚠ マイクが使えません: {error}\n直し方: Windowsの設定 > プライバシーとセキュリティ > マイク で「マイクへのアクセス」と「デスクトップアプリがマイクにアクセスできるようにする」をオンにして、このアプリを再起動してね"
+    )
+}
+
+/// PCMの音量レベル 0.0〜1.0（メーター表示用）。
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+fn pcm_level(pcm: &[i16]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let rms = (pcm.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt();
+    ((rms / i16::MAX as f64) * 4.0).clamp(0.0, 1.0) as f32
 }
 
 /// 通話スレッド: tokio ランタイムで kotori-client を回す。
@@ -660,6 +692,7 @@ impl KotoriApp {
                     self.invite_kind = None;
                     self.sharing = false;
                     self.screen_capture = None;
+                    self.share_started_at = None;
                     self.peers.clear();
                     self.self_speaking = false;
                     self.self_level = 0.0;
@@ -722,6 +755,8 @@ impl KotoriApp {
         spawn_tailscale_install(self.tailscale_install_tx.clone());
     }
 
+    /// マイク/スピーカーを実際に開いて確認する。起動直後と入室時に呼ぶ。
+    /// 開けなければ理由と直し方を mic_status に残して画面に出す。
     fn start_audio(&mut self) {
         #[cfg(feature = "audio")]
         {
@@ -729,19 +764,60 @@ impl KotoriApp {
                 return;
             }
             let (tx, rx) = channel::<Vec<i16>>();
+            let (level_tx, level_rx) = channel::<f32>();
+            self.mic_level_rx = Some(level_rx);
             let cmd_tx = self.cmd_tx.clone();
             std::thread::spawn(move || {
                 while let Ok(pcm) = rx.recv() {
+                    // 入室前でもメーターが動くようローカルで音量を測る。
+                    // 音声自体は入室中だけ相手へ送られる（未入室時は破棄）。
+                    let _ = level_tx.send(pcm_level(&pcm));
                     if cmd_tx.send(UiCommand::AudioPcm(pcm)).is_err() {
                         break;
                     }
                 }
             });
             match audio::start(tx, self.playback.clone()) {
-                Ok(io) => self.audio_io = Some(io),
-                Err(e) => self.status = e,
+                Ok(io) => {
+                    if let Some(error) = &io.input_error {
+                        self.mic_ok = false;
+                        self.mic_status = Some(mic_guidance(error));
+                    } else {
+                        self.mic_ok = true;
+                        self.mic_status = Some(format!(
+                            "🎙 マイクOK（{}）。話すと下のメーターが動くよ",
+                            io.input_name.as_deref().unwrap_or("マイク")
+                        ));
+                    }
+                    if let Some(error) = &io.output_error {
+                        let note = format!("⚠ スピーカーが使えません: {error}");
+                        self.mic_status = Some(match self.mic_status.take() {
+                            Some(prev) => format!("{prev}\n{note}"),
+                            None => note,
+                        });
+                    }
+                    self.audio_io = Some(io);
+                }
+                Err(e) => {
+                    self.mic_ok = false;
+                    self.mic_status = Some(mic_guidance(&e));
+                }
             }
         }
+        #[cfg(not(feature = "audio"))]
+        {
+            self.mic_ok = false;
+            self.mic_status = Some("⚠ このビルドはマイク機能なしです（audio feature 無効）".into());
+        }
+    }
+
+    /// マイクを閉じて開き直す（権限を直した後の再確認用）。
+    fn recheck_mic(&mut self) {
+        #[cfg(feature = "audio")]
+        {
+            self.audio_io = None;
+        }
+        self.start_audio();
     }
 
     /// 画面共有のfps上限（30/60）を切り替える。共有中ならキャプチャと
@@ -759,31 +835,41 @@ impl KotoriApp {
     }
 
     fn toggle_sharing(&mut self) {
-        self.sharing = !self.sharing;
         let profile = self.controller.profile();
-        let _ = self
-            .cmd_tx
-            .send(UiCommand::SetSharing(self.sharing, profile));
         if self.sharing {
-            let (tx, rx) = channel::<(Vec<u8>, u32, u32)>();
-            let cmd_tx = self.cmd_tx.clone();
-            std::thread::spawn(move || {
-                while let Ok((data, w, h)) = rx.recv() {
-                    if cmd_tx.send(UiCommand::ScreenBgra(data, w, h)).is_err() {
-                        break;
-                    }
-                }
-            });
-            match screen::start(tx, profile.max_fps) {
-                Ok(capture) => self.screen_capture = Some(capture),
-                Err(e) => {
-                    self.status = e;
-                    self.sharing = false;
-                    let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile));
+            self.sharing = false;
+            self.screen_capture = None;
+            self.share_started_at = None;
+            let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile));
+            self.status = "画面共有を止めました".into();
+            return;
+        }
+        // 先に実際にキャプチャを開始し、成功してから「共有中」にする。
+        // 失敗したら理由を表示し、共有中表示にはしない。
+        let (tx, rx) = channel::<(Vec<u8>, u32, u32)>();
+        let cmd_tx = self.cmd_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok((data, w, h)) = rx.recv() {
+                if cmd_tx.send(UiCommand::ScreenBgra(data, w, h)).is_err() {
+                    break;
                 }
             }
-        } else {
-            self.screen_capture = None;
+        });
+        match screen::start(tx, profile.max_fps) {
+            Ok(capture) => {
+                self.screen_capture = Some(capture);
+                self.sharing = true;
+                self.share_started_at = Some(std::time::Instant::now());
+                let _ = self.cmd_tx.send(UiCommand::SetSharing(true, profile));
+                self.status = "画面共有を開始しました".into();
+            }
+            Err(e) => {
+                self.sharing = false;
+                self.screen_capture = None;
+                self.status = format!(
+                    "⚠ 画面共有を開始できませんでした: {e}（他のアプリが画面を使っていないか確認してね）"
+                );
+            }
         }
     }
 }
@@ -791,6 +877,18 @@ impl KotoriApp {
 impl eframe::App for KotoriApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        if !self.mic_checked_at_start {
+            // 起動直後にマイクを実際に開いて確認する（権限なしを入室前に知らせる）
+            self.mic_checked_at_start = true;
+            self.start_audio();
+        }
+        if let Some(rx) = &self.mic_level_rx {
+            while let Ok(level) = rx.try_recv() {
+                if !self.joined {
+                    self.self_level = if self.muted { 0.0 } else { level };
+                }
+            }
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(egui::RichText::new("🐦 Kotori Call").color(LEAF));
             ui.label(
@@ -802,55 +900,6 @@ impl eframe::App for KotoriApp {
                     .color(NEST)
                     .small(),
             );
-            ui.separator();
-
-            // Tailscale: 未接続なら目立つインストールボタン、接続済みなら表示だけ
-            self.refresh_tailscale();
-            match self.tailscale_ip {
-                Some(ip) => {
-                    ui.label(
-                        egui::RichText::new(format!("✅ Tailscale接続済み（{ip}）"))
-                            .color(LEAF)
-                            .strong(),
-                    );
-                    ui.small("ポート開放なしで、インターネット越しの友達とつながれるよ");
-                }
-                None => {
-                    ui.label(
-                        egui::RichText::new(
-                            "ログイン不要モードが既定だよ。Tailscaleは任意（同じtailnet同士の予備方式）",
-                        )
-                        .strong(),
-                    );
-                    let install_label = if self.tailscale_installing {
-                        "Tailscaleをインストール中…（開いた画面で進めてね）"
-                    } else {
-                        "⬇ Tailscaleをインストール"
-                    };
-                    if ui
-                        .add_enabled(
-                            !self.tailscale_installing,
-                            egui::Button::new(
-                                egui::RichText::new(install_label)
-                                    .size(18.0)
-                                    .color(egui::Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(LEAF)
-                            .min_size(egui::vec2(ui.available_width(), 44.0)),
-                        )
-                        .clicked()
-                    {
-                        self.start_tailscale_install();
-                    }
-                    ui.small(
-                        "無言では入らないよ。開いたインストーラー画面で進めて、終わったらログインして友達と同じtailnetに入ってね",
-                    );
-                }
-            }
-            if let Some(status) = &self.tailscale_status {
-                ui.small(egui::RichText::new(status).color(NEST));
-            }
             ui.separator();
 
             ui.label("招待文を貼る（サーバーとコードを自動で入れる）");
@@ -911,23 +960,6 @@ impl eframe::App for KotoriApp {
                     self.connecting = true;
                     let _ = self.cmd_tx.send(UiCommand::Join {
                         server_url: self.server_url.clone(),
-                        room_code: self.room_code.clone(),
-                        display_name: self.display_name.clone(),
-                    });
-                }
-                if ui
-                    .add_enabled(
-                        !self.joined && !self.connecting,
-                        egui::Button::new("🏠 LAN/Tailscaleで作る"),
-                    )
-                    .on_hover_text("内蔵サーバーで部屋を作る予備方式（同じWi-Fiか同じtailnet向け）")
-                    .clicked()
-                {
-                    self.room_code = RoomCode::generate().as_str().to_string();
-                    self.hosting = true;
-                    self.connecting = true;
-                    self.status = "部屋を作っています…".into();
-                    let _ = self.cmd_tx.send(UiCommand::CreateRoom {
                         room_code: self.room_code.clone(),
                         display_name: self.display_name.clone(),
                     });
@@ -1038,6 +1070,46 @@ impl eframe::App for KotoriApp {
                 }
             });
 
+            if let Some(mic_status) = &self.mic_status {
+                let color = if self.mic_ok { LEAF } else { NEST };
+                ui.label(egui::RichText::new(mic_status).color(color).small());
+            }
+            if !self.mic_ok && ui.button("マイクを再確認").clicked() {
+                self.recheck_mic();
+            }
+            if self.sharing {
+                let frames = self
+                    .screen_capture
+                    .as_ref()
+                    .map(|c| c.frames_sent())
+                    .unwrap_or(0);
+                let capture_error = self.screen_capture.as_ref().and_then(|c| c.error());
+                if let Some(error) = capture_error {
+                    ui.label(egui::RichText::new(format!("⚠ {error}")).color(NEST).small());
+                } else if frames == 0
+                    && self
+                        .share_started_at
+                        .map(|at| at.elapsed() > std::time::Duration::from_secs(2))
+                        .unwrap_or(false)
+                {
+                    ui.label(
+                        egui::RichText::new(
+                            "⚠ 画面共有中のはずなのにフレームが送れていません。一度止めて、もう一度開始してね",
+                        )
+                        .color(NEST)
+                        .small(),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!("🖥 画面共有中（送信フレーム {frames}）"))
+                            .color(LEAF)
+                            .small(),
+                    );
+                }
+            } else if !self.joined {
+                ui.small("画面共有は部屋に入ってから開始できるよ");
+            }
+
             ui.horizontal(|ui| {
                 ui.label("画面共有の上限:");
                 if ui.selectable_label(self.fps_cap == 30, "30fps").clicked() {
@@ -1111,6 +1183,63 @@ impl eframe::App for KotoriApp {
             }
 
             ui.separator();
+            // 予備方式は普段の導線から外して折りたたむ。
+            // 既定はログイン不要モードで「部屋を作る」一択。
+            egui::CollapsingHeader::new("予備の接続方法（通常は使わない）")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.small(
+                        "通常は上の「部屋を作る」だけでOK（ログイン・メール・ポート開放すべて不要）。下は公開ブローカーが使えない時などの予備だよ。",
+                    );
+                    ui.small(
+                        "LANで作る: 同じWi-Fi内の友達専用。このPCが受付サーバーになるので、家の外の友達は入れないよ。",
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.joined && !self.connecting,
+                            egui::Button::new("🏠 LANで作る（同じWi-Fi内専用）"),
+                        )
+                        .clicked()
+                    {
+                        self.room_code = RoomCode::generate().as_str().to_string();
+                        self.hosting = true;
+                        self.connecting = true;
+                        self.status = "LANで部屋を作っています…".into();
+                        let _ = self.cmd_tx.send(UiCommand::CreateRoom {
+                            room_code: self.room_code.clone(),
+                            display_name: self.display_name.clone(),
+                        });
+                    }
+                    ui.small(
+                        "Tailscale: 全員がログインして同じtailnetに入る場合だけ使える予備方式。友達がログインできないなら使わないでね。",
+                    );
+                    self.refresh_tailscale();
+                    match self.tailscale_ip {
+                        Some(ip) => {
+                            ui.small(format!("✅ Tailscale接続済み（{ip}）"));
+                        }
+                        None => {
+                            let install_label = if self.tailscale_installing {
+                                "Tailscaleをインストール中…"
+                            } else {
+                                "Tailscaleをインストール（任意）"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !self.tailscale_installing,
+                                    egui::Button::new(install_label),
+                                )
+                                .clicked()
+                            {
+                                self.start_tailscale_install();
+                            }
+                        }
+                    }
+                    if let Some(status) = &self.tailscale_status {
+                        ui.small(egui::RichText::new(status).color(NEST));
+                    }
+                });
+            ui.separator();
             ui.label(&self.status);
         });
         // イベントを拾うため定期的に再描画（軽く）
@@ -1157,5 +1286,20 @@ mod font_tests {
         .unwrap();
         assert!(picked.to_string_lossy().contains("Windows"));
         assert!(picked.ends_with("YuGothM.ttc"));
+    }
+    #[test]
+    fn mic_guidance_includes_reason_and_fix() {
+        let text = mic_guidance("マイクが見つかりません");
+        assert!(text.contains("マイクが見つかりません"));
+        assert!(text.contains("プライバシーとセキュリティ"));
+        assert!(text.contains("マイクへのアクセス"));
+    }
+
+    #[test]
+    fn pcm_level_silence_and_loud() {
+        assert_eq!(pcm_level(&[]), 0.0);
+        assert_eq!(pcm_level(&[0; 960]), 0.0);
+        assert!(pcm_level(&[16_000; 960]) > 0.5);
+        assert!(pcm_level(&[i16::MAX; 960]) <= 1.0);
     }
 }

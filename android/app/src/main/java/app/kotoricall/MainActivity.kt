@@ -58,6 +58,8 @@ class MainActivity : Activity() {
     private lateinit var remoteView: ImageView
     private lateinit var tailscaleLabel: TextView
     private lateinit var tailscaleButton: Button
+    /** 権限エラー等のローカル案内。statusは定期更新で上書きされるので分ける。 */
+    private lateinit var localMessage: TextView
 
     private var nativeOk = false
     private var nativeError: String? = null
@@ -191,21 +193,35 @@ class MainActivity : Activity() {
             }
         }
         root.addView(status)
+        localMessage = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.rgb(166, 124, 82))
+        }
+        root.addView(localMessage)
 
-        // Tailscale案内（ポート開放なしでインターネット越しの友達とつながる方法）
-        // 未接続なら目立つインストールボタン、接続済み（100.x検出）ならボタンは隠す
+        // 予備方式（Tailscale）は普段の導線から外し、折りたたんで小さく置く。
+        // 既定はログイン不要モードで「部屋を作る」一択。
         tailscaleLabel = TextView(this).apply {
             textSize = 13f
             setTextColor(muted)
+            visibility = View.GONE
         }
-        root.addView(tailscaleLabel)
         tailscaleButton = Button(this).apply {
-            text = "⬇ Tailscaleをインストール"
-            textSize = 18f
-            backgroundTintList = ColorStateList.valueOf(leaf)
-            setTextColor(Color.WHITE)
+            text = "Tailscaleをインストール（任意）"
+            visibility = View.GONE
             setOnClickListener { openTailscaleInstall() }
         }
+        val fallbackToggle = Button(this).apply {
+            text = "予備の接続方法（通常は使わない）"
+            setOnClickListener {
+                val show = tailscaleLabel.visibility != View.VISIBLE
+                tailscaleLabel.visibility = if (show) View.VISIBLE else View.GONE
+                tailscaleButton.visibility =
+                    if (show && tailscaleIp() == null) View.VISIBLE else View.GONE
+            }
+        }
+        root.addView(fallbackToggle)
+        root.addView(tailscaleLabel)
         root.addView(tailscaleButton)
         refreshTailscaleUi()
 
@@ -401,6 +417,7 @@ class MainActivity : Activity() {
                 joining = false
                 joined = ok
                 if (ok) {
+                    localMessage.text = ""
                     roomCodeLabel.text = roomCode
                     muted = false
                     NativeBridge.setMuted(false)
@@ -463,6 +480,7 @@ class MainActivity : Activity() {
             // 同意結果は前面サービスへ渡し、サービス側で VirtualDisplay を作る
             CallService.startShare(this, resultCode, data)
         } else {
+            localMessage.text = "⚠ 画面共有が許可されませんでした。共有するには同意画面で「今すぐ開始」を選んでね"
             toast("画面共有が許可されませんでした")
         }
     }
@@ -483,6 +501,8 @@ class MainActivity : Activity() {
                 }
             } else {
                 pendingCreate = false
+                localMessage.text =
+                    "⚠ マイクの許可がないと声が届きません。設定 > アプリ > Kotori Call > 権限 > マイク を許可して、もう一度押してね"
                 toast("マイク権限が必要です")
             }
         }
@@ -517,7 +537,7 @@ class MainActivity : Activity() {
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuffer <= 0) {
-            runOnUiThread { toast("マイクを初期化できません") }
+            runOnUiThread { localMessage.text = "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね"; toast("マイクを初期化できません") }
             return
         }
         val recorder = try {
@@ -533,12 +553,12 @@ class MainActivity : Activity() {
                 .setBufferSizeInBytes(max(minBuffer, FRAME_SAMPLES * 2 * 4))
                 .build()
         } catch (e: Exception) {
-            runOnUiThread { toast("マイクを初期化できません") }
+            runOnUiThread { localMessage.text = "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね"; toast("マイクを初期化できません") }
             return
         }
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
-            runOnUiThread { toast("マイクを初期化できません（48kHz非対応の可能性）") }
+            runOnUiThread { localMessage.text = "⚠ マイクを初期化できません（48kHz非対応の可能性）"; toast("マイクを初期化できません") }
             return
         }
         try {
@@ -641,14 +661,15 @@ class MainActivity : Activity() {
 
     private fun refreshTailscaleUi() {
         val ip = tailscaleIp()
-        tailscaleButton.visibility = if (ip != null) View.GONE else View.VISIBLE
+        if (ip != null) {
+            tailscaleButton.visibility = View.GONE
+        }
         tailscaleLabel.text = if (ip != null) {
-            "✅ Tailscale接続済み: $ip（ポート開放不要）。" +
-                "部屋を作る友達の接続先（ws://100.x.x.x:8080/ws）とコードを入れて「部屋に入る」だけだよ"
+            "✅ Tailscale接続済み: $ip（予備方式）"
         } else {
-            "ログイン不要モードが既定だよ（招待文を貼るだけ）。Tailscaleは任意の予備方式。" +
-                "下のボタンから入れて、友達と同じネットワーク（tailnet）に入ってね。" +
-                "MediaPad M5（Android 9）で動くかはストア表示で確認してね"
+            "通常は上の「部屋を作る」だけでOK（ログイン・メール・ポート開放すべて不要）。" +
+                "Tailscaleは全員がログインして同じtailnetに入る場合だけの予備方式だよ。" +
+                "友達がログインできないなら使わないでね"
         }
     }
 

@@ -79,27 +79,52 @@ mod device {
     pub struct AudioIo {
         _input: Option<cpal::Stream>,
         _output: Option<cpal::Stream>,
+        /// マイク名（開けた場合）。UIの権限・デバイス確認表示用。
+        pub input_name: Option<String>,
+        /// マイクを開けなかった理由（権限なし・デバイスなし等）。黙って無視しない。
+        pub input_error: Option<String>,
+        /// スピーカーを開けなかった理由。
+        pub output_error: Option<String>,
     }
 
     /// マイク入力を開始し、48kHzモノラルPCMを `tx` へ流す。
     /// スピーカー出力は `playback` バッファから再生する。
     pub fn start(tx: Sender<Vec<i16>>, playback: PlaybackBuffer) -> Result<AudioIo, String> {
         let host = cpal::default_host();
-        let input = start_input(&host, tx).ok();
-        let output = start_output(&host, playback).ok();
+        // マイク/スピーカーの失敗は握りつぶさず、理由をUIへ返す
+        // （権限が無いのに「入室できたが声が届かない」状態にしない）。
+        let (input, input_name, input_error) = match start_input(&host, tx) {
+            Ok((stream, name)) => (Some(stream), Some(name), None),
+            Err(e) => (None, None, Some(e)),
+        };
+        let (output, output_error) = match start_output(&host, playback) {
+            Ok(stream) => (Some(stream), None),
+            Err(e) => (None, Some(e)),
+        };
         if input.is_none() && output.is_none() {
-            return Err("音声デバイスを開けませんでした".into());
+            return Err(format!(
+                "マイク: {} / スピーカー: {}",
+                input_error.as_deref().unwrap_or("不明"),
+                output_error.as_deref().unwrap_or("不明")
+            ));
         }
         Ok(AudioIo {
             _input: input,
             _output: output,
+            input_name,
+            input_error,
+            output_error,
         })
     }
 
-    fn start_input(host: &cpal::Host, tx: Sender<Vec<i16>>) -> Result<cpal::Stream, String> {
+    fn start_input(
+        host: &cpal::Host,
+        tx: Sender<Vec<i16>>,
+    ) -> Result<(cpal::Stream, String), String> {
         let device = host
             .default_input_device()
-            .ok_or("マイクが見つかりません")?;
+            .ok_or("マイクが見つかりません（接続とWindowsのサウンド設定を確認してね）")?;
+        let name = device.name().unwrap_or_else(|_| "マイク".into());
         let config = device.default_input_config().map_err(|e| e.to_string())?;
         let channels = config.channels() as usize;
         let rate = config.sample_rate().0;
@@ -126,8 +151,10 @@ mod device {
             _ => return Err("未対応のマイク形式です".into()),
         }
         .map_err(|e| e.to_string())?;
-        stream.play().map_err(|e| e.to_string())?;
-        Ok(stream)
+        stream
+            .play()
+            .map_err(|e| format!("マイクを開始できませんでした（権限が無い可能性）: {e}"))?;
+        Ok((stream, name))
     }
 
     fn start_output(host: &cpal::Host, playback: PlaybackBuffer) -> Result<cpal::Stream, String> {

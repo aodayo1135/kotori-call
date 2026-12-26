@@ -205,26 +205,26 @@ struct ContentView: View {
     }
 
     private var tailscaleCard: some View {
+        // 予備方式は普段の導線から外して折りたたむ。既定はログイン不要モード。
         card {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("インターネット越しの友達と話すなら")
-                    .font(.headline)
-                Text("ログイン不要モードが既定だよ。Tailscaleは任意の予備方式（全員が同じtailnetに入る場合）。")
-                    .font(.footnote)
-                    .foregroundColor(KotoriTheme.muted)
-                Button {
-                    if let url = URL(
-                        string: "https://apps.apple.com/app/tailscale/id1470499037")
-                    {
-                        openURL(url)
+            DisclosureGroup("予備の接続方法（通常は使わない）") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("通常は「部屋を作る」だけでOK（ログイン・メール・ポート開放すべて不要）。Tailscaleは全員がログインして同じtailnetに入る場合だけの予備方式だよ。友達がログインできないなら使わないでね。")
+                        .font(.footnote)
+                        .foregroundColor(KotoriTheme.muted)
+                    Button {
+                        if let url = URL(
+                            string: "https://apps.apple.com/app/tailscale/id1470499037")
+                        {
+                            openURL(url)
+                        }
+                    } label: {
+                        Text("Tailscaleを入手（App Store・任意）")
                     }
-                } label: {
-                    Text("Tailscaleを入手（App Store）")
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(KotoriButtonStyle(background: KotoriTheme.leaf))
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(.footnote)
         }
     }
 
