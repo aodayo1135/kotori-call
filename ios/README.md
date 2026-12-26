@@ -20,7 +20,7 @@ iPad（と iPhone）向けの SwiftUI シェル。通話ロジックは共通の
 
 ## ⚠️ 未署名IPAは通常のiPadに入りません
 
-CI / `build-ipa.sh` が作る `KotoriCall-unsigned.ipa` は**未署名**です。
+CI / `build-ipa.sh` が作る `kotori-call-v1.0.0-beta.1-ios.ipa` は**未署名**です。
 Apple の仕組み上、未署名のアプリは通常の iPad / iPhone にはインストールできません
 （ファイルを渡しても入らない）。実機で使うには次のどちらかが必要です。
 
@@ -32,7 +32,7 @@ Apple の仕組み上、未署名のアプリは通常の iPad / iPhone には�
       「Install AltStore」→自分のiPadを選び、Apple IDでサインインする
       （Apple IDのパスワードはAltServerだけに入力する。誰にも送らない）
    3. iPad側で「設定 → 一般 → VPNとデバイス管理」から自分のApple IDを信頼する
-   4. 未署名IPA（`KotoriCall-unsigned.ipa`）をiPadへ渡し、
+   4. 未署名IPA（`kotori-call-v1.0.0-beta.1-ios.ipa`）をiPadへ渡し、
       AltStoreアプリの「My Apps → ＋」から選ぶと署名されて入る
    5. 無料Apple IDでは署名が**7日で切れる**。切れる前に、同じWi-Fiで
       AltServerが動いているPCとつないで AltStore から「Refresh All」する
@@ -48,7 +48,7 @@ Apple の仕組み上、未署名のアプリは通常の iPad / iPhone には�
 ```sh
 # Rust（rustup）+ Xcode が入った Mac で
 bash ios/build-ipa.sh
-# → ios/build/KotoriCall-unsigned.ipa
+# → ios/build/kotori-call-v1.0.0-beta.1-ios.ipa
 ```
 
 スクリプトの中身:
@@ -59,7 +59,7 @@ bash ios/build-ipa.sh
 3. `Payload/KotoriCall.app` を zip して未署名IPAにする
 
 GitHub Actions 用に `.github/workflows/build-ios.yml`（macos-latest ランナー）があり、
-Artifact `kotori-call-ios-unsigned-ipa` としてアップロードする。
+Artifact `kotori-call-v1.0.0-beta.1-ios` としてアップロードする。
 macOS arm64 ランナーは混雑時に待ちが長く、まれに Runner を取得できず
 失敗することがある。その場合はコードの問題ではないので、再実行する。
 

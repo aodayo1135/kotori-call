@@ -1,0 +1,42 @@
+name: Build Windows (.exe)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Kotori Call (release, audio + screen)
+        run: cargo build --release -p kotori-windows --features audio,screen
+
+      # 配布ファイル名にバージョンを入れる
+      # （例: kotori-call-v1.0.0-beta.1-windows-x64.exe）。
+      # バージョンは Cargo.toml の workspace version が正。
+      - name: Name .exe with version
+        shell: pwsh
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          $v = $m.Matches[0].Groups[1].Value
+          if (-not $v) { throw "Cargo.toml からバージョンを読めませんでした" }
+          "KOTORI_VERSION=$v" >> $env:GITHUB_ENV
+          Copy-Item target/release/kotori-call.exe "target/release/kotori-call-v$v-windows-x64.exe"
+          Get-Item "target/release/kotori-call-v$v-windows-x64.exe"
+
+      - name: Upload .exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotori-call-v${{ env.KOTORI_VERSION }}-windows-x64
+          path: target/release/kotori-call-v${{ env.KOTORI_VERSION }}-windows-x64.exe
+          if-no-files-found: error

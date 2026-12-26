@@ -61,7 +61,7 @@ if (fixedKeystorePath != null) {
 
 // versionCodeはCI実行番号等から上げられるようにする（古い版の誤配布防止）。
 val appVersionCode = System.getenv("KOTORI_VERSION_CODE")
-    ?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+    ?.toIntOrNull()?.takeIf { it > 0 } ?: 10000
 
 android {
     namespace = "app.kotoricall"
@@ -73,7 +73,7 @@ android {
         minSdk = 28
         targetSdk = 34
         versionCode = appVersionCode
-        versionName = "0.1.0"
+        versionName = "1.0.0-beta.1"
 
         // MediaPad M5 (Kirin 960) は arm64。APKを軽くするため arm64-v8a のみ。
         ndk {

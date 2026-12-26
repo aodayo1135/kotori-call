@@ -1643,7 +1643,10 @@ impl eframe::App for KotoriApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-            ui.heading(egui::RichText::new("🐦 Kotori Call").color(LEAF));
+            ui.heading(
+                egui::RichText::new(concat!("🐦 Kotori Call v", env!("CARGO_PKG_VERSION")))
+                    .color(LEAF),
+            );
             ui.label(
                 egui::RichText::new("軽くて、静かな、みんなの巣。Kotoriの通話用だよ")
                     .color(MUTED),

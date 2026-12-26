@@ -22,7 +22,16 @@ cd "$REPO_ROOT"
 TARGET="aarch64-apple-ios"
 BUILD_DIR="$SCRIPT_DIR/build"
 ARCHIVE_PATH="$BUILD_DIR/KotoriCall.xcarchive"
-IPA_PATH="$BUILD_DIR/KotoriCall-unsigned.ipa"
+# 配布ファイル名にバージョンを入れる（例: kotori-call-v1.0.0-beta.1-ios.ipa）。
+# バージョンは Cargo.toml の workspace version が正。
+KOTORI_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)"
+if [ -z "$KOTORI_VERSION" ]; then
+  echo "error: Cargo.toml からバージョンを読めませんでした" >&2
+  exit 1
+fi
+IPA_PATH="$BUILD_DIR/kotori-call-v${KOTORI_VERSION}-ios.ipa"
+# 旧ワークフローが KotoriCall-unsigned.ipa を拾う間はそちらも残す（中身は同一）。
+LEGACY_IPA_PATH="$BUILD_DIR/KotoriCall-unsigned.ipa"
 
 # 1. Rust staticlib（libkotori_ios.a）
 if command -v rustup >/dev/null 2>&1; then
@@ -62,7 +71,7 @@ APP_PATH="$ARCHIVE_PATH/Products/Applications/KotoriCall.app"
 test -d "$APP_PATH"
 
 # 3. 未署名IPA化（Payload/ に .app を入れて zip）
-rm -rf "$BUILD_DIR/Payload" "$IPA_PATH"
+rm -rf "$BUILD_DIR/Payload" "$IPA_PATH" "$LEGACY_IPA_PATH"
 mkdir -p "$BUILD_DIR/Payload"
 cp -R "$APP_PATH" "$BUILD_DIR/Payload/"
 ditto -c -k --sequesterRsrc --keepParent "$BUILD_DIR/Payload" "$IPA_PATH"
@@ -92,6 +101,7 @@ if ! verify_ipa; then
   exit 1
 fi
 echo "verified: IPA 内に Info.plist とアイコンを確認"
+cp "$IPA_PATH" "$LEGACY_IPA_PATH"
 
 echo "built: $IPA_PATH"
 echo "⚠️ 未署名IPAです。通常のiPadにはそのまま入りません（AltStore等での再署名が必要）。"

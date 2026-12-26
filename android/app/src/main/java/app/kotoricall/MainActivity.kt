@@ -207,7 +207,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.rgb(250, 246, 238))
         }
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call"
+            text = "🐦 Kotori Call v1.0.0-beta.1"
             textSize = 26f
             setTextColor(leaf)
         })

@@ -1,0 +1,41 @@
+name: Build iOS (.ipa, unsigned)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable) + iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build unsigned .ipa (script)
+        run: bash ios/build-ipa.sh
+
+      # 配布ファイル名にバージョンを入れる
+      # （例: kotori-call-v1.0.0-beta.1-ios.ipa、script が生成済み。未署名）。
+      # バージョンは Cargo.toml の workspace version が正。
+      - name: Read version
+        run: |
+          v="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$v" ]; then echo "::error::Cargo.toml からバージョンを読めませんでした"; exit 1; fi
+          echo "KOTORI_VERSION=$v" >> "$GITHUB_ENV"
+          ls -lh "ios/build/kotori-call-v${v}-ios.ipa"
+
+      - name: Upload .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotori-call-v${{ env.KOTORI_VERSION }}-ios
+          path: ios/build/kotori-call-v${{ env.KOTORI_VERSION }}-ios.ipa
+          if-no-files-found: error

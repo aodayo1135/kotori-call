@@ -132,9 +132,11 @@ if [ -n "${KOTORI_KEYSTORE_BASE64:-}" ]; then
 else
   echo "::warning::署名鍵 Secrets（KOTORI_KEYSTORE_BASE64）が未登録です。ビルドごとに署名が変わり、更新時は旧版のアンインストールが必要になります。android/README.md を参照してください"
 fi
-# versionCode を CI 実行番号で単調に上げる（古い apk の誤インストール防止）
+# versionCode はバージョン由来の土台（v1.0.0-beta.1 → 10000）に CI 実行番号を
+# 足して単調に上げる（古い apk の誤インストール防止・上書き可能）。
+# バージョンを上げたら土台も上げること（build.gradle.kts の既定値と一致）。
 if [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
-  export KOTORI_VERSION_CODE="$GITHUB_RUN_NUMBER"
+  export KOTORI_VERSION_CODE="$((10000 + GITHUB_RUN_NUMBER))"
 fi
 
 run_logged gradle -p android assembleDebug --stacktrace
@@ -164,3 +166,15 @@ if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/libc++_shared.so"; then
 fi
 echo "OK: apk contains lib/arm64-v8a/libc++_shared.so"
 unzip -l "$APK" | grep "lib/arm64-v8a/"
+# 配布ファイル名にバージョンを入れる（例: kotori-call-v1.0.0-beta.1-android-arm64.apk）。
+# バージョンは Cargo.toml の workspace version が正。旧ワークフローが
+# app-debug.apk を拾う間はそちらも残す（中身は同一）。
+KOTORI_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+if [ -z "$KOTORI_VERSION" ]; then
+  echo "::error::Cargo.toml からバージョンを読めませんでした"
+  exit 1
+fi
+VERSIONED_APK="android/app/build/outputs/apk/debug/kotori-call-v${KOTORI_VERSION}-android-arm64.apk"
+cp "$APK" "$VERSIONED_APK"
+ls -lh "$VERSIONED_APK"
+echo "OK: versioned apk: $VERSIONED_APK"

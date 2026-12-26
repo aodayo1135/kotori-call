@@ -4,7 +4,7 @@ import Foundation
 /// 通話ロジックは Rust 側（kotori-client）に置き、Swift は
 /// 権限・マイク/スピーカー・画面表示など Apple 固有処理だけを担当する。
 enum NativeBridge {
-    /// 疎通確認用。例: "kotori-core 0.1.0"
+    /// 疎通確認用。例: "kotori-core 1.0.0-beta.1"
     static var version: String {
         takeString(kotori_version())
     }
